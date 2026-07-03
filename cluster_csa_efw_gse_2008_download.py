@@ -9,15 +9,14 @@ from __future__ import annotations
   - 时间范围：直接在代码顶部 START_DATE 和 END_DATE 配置
   - 保存目录：/Volumes/KIOXIA/database/data/cluster/c1/efw/efield_GSE/2008 等（自动按年份分类）
   - 通道：官方 csa-sl-tap TAP 清单 + csa-sl-tap/data streamed 直连数据接口
-  - 格式：只接受 CSA 清单中的真实 .cdf/.cdf.gz 文件
+  - 格式：只接受 CSA 清单中的真实 .cef/.cef.gz 文件
   - 并行：5 个文件同时下载
   - 已有最终文件自动跳过
   - 失败自动重试；下载中断时保留 .part 文件
 
 重要：
-  当前 ESA CSA 清单中 C*_CP_EFW_L3_E3D_GSE 是 CEF 数据集，不是 CDF。
-  本脚本会拒绝把 .cef/.cef.gz 改名为 .cdf/.cdf.gz；如果 CSA 只提供
-  CEF，会直接报错退出。
+  ESA CSA 中 C*_CP_EFW_L3_E3D_GSE 是 CEF 数据集，不是 CDF。本脚本会
+  保留 .cef.gz 格式下载，不做 CEF 到 CDF 的格式转换。
 
 注意：CSA streamed 接口当前会忽略 HTTP Range，并返回 200 全文件。
 脚本仍会在服务器返回 206 时续接 .part；如果服务器忽略 Range，则重下当前
@@ -63,8 +62,9 @@ DEFAULT_WORKERS = 5
 DEFAULT_RETRIES = 5
 DEFAULT_TIMEOUT = 180
 CHUNK_SIZE = 1024 * 1024
-USER_AGENT = "cluster-csa-efw-gse-cdf-downloader/2.0"
-REQUIRED_FILE_TYPE = "cdf"
+USER_AGENT = "cluster-csa-efw-gse-cef-downloader/3.0"
+REQUIRED_FILE_TYPE = "cef"
+DELIVERY_FORMAT = "CEF"
 
 
 @dataclass(frozen=True)
@@ -124,18 +124,18 @@ def normalize_csa_time(value: str) -> str:
     return text + "Z"
 
 
-def cdf_inventory_filename(file_name: str, extension: str | None) -> str:
+def cef_inventory_filename(file_name: str, extension: str | None) -> str:
     name = str(file_name)
     ext = str(extension or "")
     if ext.endswith(".gz") and not name.lower().endswith(".gz"):
         name = name + ".gz"
-    if not (name.lower().endswith(".cdf") or name.lower().endswith(".cdf.gz")):
-        raise RuntimeError(f"CSA 清单文件不是 CDF: {name}")
+    if not (name.lower().endswith(".cef") or name.lower().endswith(".cef.gz")):
+        raise RuntimeError(f"CSA 清单文件不是 CEF: {name}")
     return name
 
 
-def require_cdf_inventory(rows: list[dict]) -> None:
-    non_cdf: dict[tuple[str, str, str], int] = {}
+def require_cef_inventory(rows: list[dict]) -> None:
+    non_cef: dict[tuple[str, str, str], int] = {}
     examples: list[str] = []
 
     for row in rows:
@@ -143,35 +143,33 @@ def require_cdf_inventory(rows: list[dict]) -> None:
         file_name = str(row.get("file_name") or "")
         file_type = str(row.get("file_type") or "").strip().lower()
         extension = str(row.get("extension") or "").strip().lower()
-        looks_like_cdf = (
+        looks_like_cef = (
             file_type == REQUIRED_FILE_TYPE
-            and (file_name.lower().endswith(".cdf") or file_name.lower().endswith(".cdf.gz"))
-            and ".cdf" in extension
+            and (file_name.lower().endswith(".cef") or file_name.lower().endswith(".cef.gz"))
+            and ".cef" in extension
         )
-        if looks_like_cdf:
+        if looks_like_cef:
             continue
 
         key = (dataset_id, file_type or "<empty>", extension or "<empty>")
-        non_cdf[key] = non_cdf.get(key, 0) + 1
+        non_cef[key] = non_cef.get(key, 0) + 1
         if len(examples) < 4:
             examples.append(f"{dataset_id}: {file_name} ({file_type}, {extension})")
 
-    if not non_cdf:
+    if not non_cef:
         return
 
     summary = [
         f"{dataset_id}: file_type={file_type}, extension={extension}, files={count}"
-        for (dataset_id, file_type, extension), count in sorted(non_cdf.items())
+        for (dataset_id, file_type, extension), count in sorted(non_cef.items())
     ]
     raise RuntimeError(
-        "ESA CSA 清单显示目标数据不是 CDF；拒绝下载 CEF 或把 CEF 改名为 CDF。\n"
-        + "非 CDF 清单摘要:\n  "
+        "ESA CSA 清单显示目标数据不是 CEF；拒绝下载非 CEF 文件。\n"
+        + "非 CEF 清单摘要:\n  "
         + "\n  ".join(summary[:12])
         + ("\n  ..." if len(summary) > 12 else "")
         + "\n示例:\n  "
         + "\n  ".join(examples)
-        + "\n如果必须使用 CDF，需要选择 ESA CSA 中真实 file_extension='cdf' 的数据集，"
-        + "或在单独流程里显式做 CEF 到 CDF 的格式转换。"
     )
 
 
@@ -221,7 +219,7 @@ def build_data_url(
         "DATASET_ID": dataset_id,
         "START_DATE": normalize_csa_time(start_time),
         "END_DATE": normalize_csa_time(end_time),
-        "DELIVERY_FORMAT": "CDF",
+        "DELIVERY_FORMAT": DELIVERY_FORMAT,
         "GZIP": "1" if gzip_output else "0",
     }
     return CSA_DATA_URL + "?" + urllib.parse.urlencode(params)
@@ -244,13 +242,13 @@ def build_jobs(start_date: str, end_date: str, output_root: Path, timeout: int) 
 
     payload = tap_query(query, timeout=timeout)
     rows = rows_from_tap(payload)
-    require_cdf_inventory(rows)
+    require_cef_inventory(rows)
 
     for row in rows:
         dataset_id = str(row["dataset_id"])
         spacecraft = dataset_id.split("_", 1)[0].lower()
         file_type = str(row.get("file_type") or "").strip().lower()
-        final_name = cdf_inventory_filename(str(row["file_name"]), row.get("extension"))
+        final_name = cef_inventory_filename(str(row["file_name"]), row.get("extension"))
         gzip_output = final_name.lower().endswith(".gz")
         start_time = str(row["file_start_date"])
         end_time = str(row["file_end_date"])
@@ -274,7 +272,7 @@ def build_jobs(start_date: str, end_date: str, output_root: Path, timeout: int) 
 
 
 def read_payload_prefix(path: Path, size: int = 4096) -> bytes:
-    if path.suffix.lower() != ".gz":
+    if not path.name.lower().endswith((".gz", ".gz.part")):
         with path.open("rb") as handle:
             return handle.read(size)
 
@@ -292,17 +290,21 @@ def read_payload_prefix(path: Path, size: int = 4096) -> bytes:
 
 def validate_download(path: Path, expected_file_type: str, response_filename: str | None = None) -> None:
     if expected_file_type.lower() != REQUIRED_FILE_TYPE:
-        raise RuntimeError(f"内部错误：预期下载格式不是 CDF: {expected_file_type}")
-    if response_filename and ".cdf" not in response_filename.lower():
-        raise RuntimeError(f"服务器响应文件名不是 CDF: {response_filename}")
+        raise RuntimeError(f"内部错误：预期下载格式不是 CEF: {expected_file_type}")
+    if response_filename and ".cef" not in response_filename.lower():
+        raise RuntimeError(f"服务器响应文件名不是 CEF: {response_filename}")
 
     prefix = read_payload_prefix(path)
     prefix_upper = prefix.upper()
 
-    if b"CEF ASCII FILE" in prefix_upper or prefix_upper.startswith(b"!---- CSA MERGED CEF FILE"):
-        raise RuntimeError("服务器返回 CEF 文件，不是 CDF 文件")
     if prefix.lstrip().startswith((b"<html", b"<!doctype", b"<?xml")):
-        raise RuntimeError("服务器返回错误页，不是 CDF 文件")
+        raise RuntimeError("服务器返回错误页，不是 CEF 文件")
+    if not (
+        b"CEF ASCII FILE" in prefix_upper
+        or b"CSA MERGED CEF FILE" in prefix_upper
+        or (b"FILE_FORMAT_VERSION" in prefix_upper and b"CEF" in prefix_upper)
+    ):
+        raise RuntimeError("服务器返回内容不像 CEF 文件")
 
 
 def download_one(job: DownloadJob, retries: int, timeout: int) -> DownloadResult:
