@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 """
-下载 ESA Cluster Science Archive 的 C1-C4 EFW 3D Electric field in GSE
-(E.B=0, 4 sec resolution) 2008 年数据。
+下载 ESA Cluster Science Archive 的 Cluster EDI spin-resolution electron
+drift velocity / electric field 数据。
 
 默认行为：
-  - 数据集：C1-C4_CP_EFW_L3_E3D_GSE
+  - 数据集：C1-C3_CE_EDI_PP_CDF，缺失时回退到 C1-C3_CP_EDI_SPIN
   - 时间范围：直接在代码顶部 START_DATE 和 END_DATE 配置
-  - 保存目录：/Volumes/KIOXIA/database/data/cluster/c1/efw/efield_GSE/2008 等（自动按年份分类）
+  - 保存目录：/Volumes/KIOXIA/database/data/cluster/c1/edi/electron_driftvelo_efield_3dvect_spinreso/2008 等（自动按年份分类）
   - 通道：官方 csa-sl-tap TAP 清单 + csa-sl-tap/data streamed 直连数据接口
-  - 格式：只接受 CSA 清单中的真实 .cef/.cef.gz 文件
+  - 格式优先级：.cdf -> .cdf.gz -> .cef -> .cef.gz
   - 并行：5 个文件同时下载
   - 已有最终文件自动跳过
   - 失败自动重试；下载中断时保留 .part 文件
 
 重要：
-  ESA CSA 中 C*_CP_EFW_L3_E3D_GSE 是 CEF 数据集，不是 CDF。本脚本会
-  保留 .cef.gz 格式下载，不做 CEF 到 CDF 的格式转换。
+  CDF 侧使用 C*_CE_EDI_PP_CDF；CEF 回退侧使用 C*_CP_EDI_SPIN。两者都
+  对应 GSE spin-resolution electron drift velocity / electric field 产品。
+  ESA CSA 当前没有 C4 的该 EDI spin-resolution 数据集。
 
 注意：CSA streamed 接口当前会忽略 HTTP Range，并返回 200 全文件。
 脚本仍会在服务器返回 206 时续接 .part；如果服务器忽略 Range，则重下当前
@@ -33,6 +34,7 @@ import gzip
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -49,10 +51,16 @@ CSA_TAP_SYNC_URL = "https://csa.esac.esa.int/csa-sl-tap/tap/sync"
 CSA_DATA_URL = "https://csa.esac.esa.int/csa-sl-tap/data"
 
 DATASETS = {
-    "c1": "C1_CP_EFW_L3_E3D_GSE",
-    "c2": "C2_CP_EFW_L3_E3D_GSE",
-    "c3": "C3_CP_EFW_L3_E3D_GSE",
-    "c4": "C4_CP_EFW_L3_E3D_GSE",
+    "c1": ("C1_CE_EDI_PP_CDF", "C1_CP_EDI_SPIN"),
+    "c2": ("C2_CE_EDI_PP_CDF", "C2_CP_EDI_SPIN"),
+    "c3": ("C3_CE_EDI_PP_CDF", "C3_CP_EDI_SPIN"),
+}
+PRODUCT_DIR = "electron_driftvelo_efield_3dvect_spinreso"
+FORMAT_PRIORITY = {
+    ("cdf", False): 0,
+    ("cdf", True): 1,
+    ("cef", False): 2,
+    ("cef", True): 3,
 }
 
 # 可在此处直接修改要下载的精确时间范围
@@ -62,22 +70,26 @@ DEFAULT_WORKERS = 5
 DEFAULT_RETRIES = 5
 DEFAULT_TIMEOUT = 180
 CHUNK_SIZE = 1024 * 1024
-USER_AGENT = "cluster-csa-efw-gse-cef-downloader/3.0"
-REQUIRED_FILE_TYPE = "cef"
-DELIVERY_FORMAT = "CEF"
+USER_AGENT = "cluster-csa-edi-spin-cdf-downloader/1.0"
+_VERSION_RE = re.compile(r"_V([0-9]+)(?=\.)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class DownloadAttempt:
+    dataset_id: str
+    file_name: str
+    file_type: str
+    output_path: Path
+    url: str
 
 
 @dataclass(frozen=True)
 class DownloadJob:
-    dataset_id: str
     spacecraft: str
-    file_name: str
-    file_type: str
     start_time: str
     end_time: str
     expected_size: int
-    output_path: Path
-    url: str
+    attempts: tuple[DownloadAttempt, ...]
 
 
 @dataclass(frozen=True)
@@ -124,53 +136,115 @@ def normalize_csa_time(value: str) -> str:
     return text + "Z"
 
 
-def cef_inventory_filename(file_name: str, extension: str | None) -> str:
+def parse_csa_time(value: str) -> datetime:
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1]
+    if "." in text:
+        text = text.split(".", 1)[0]
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S")
+
+
+def yearly_ranges(start_date: str, end_date: str) -> list[tuple[str, str]]:
+    start = parse_csa_time(start_date)
+    end = parse_csa_time(end_date)
+    if end <= start:
+        raise RuntimeError(f"END_DATE 必须晚于 START_DATE: {start_date} -> {end_date}")
+
+    ranges: list[tuple[str, str]] = []
+    cur = start
+    while cur < end:
+        next_year = datetime(cur.year + 1, 1, 1)
+        nxt = min(next_year, end)
+        ranges.append((cur.strftime("%Y-%m-%dT%H:%M:%S.000Z"), nxt.strftime("%Y-%m-%dT%H:%M:%S.000Z")))
+        cur = nxt
+    return ranges
+
+
+def all_dataset_ids() -> list[str]:
+    return [dataset_id for candidates in DATASETS.values() for dataset_id in candidates]
+
+
+def base_inventory_filename(file_name: str, extension: str | None) -> str:
     name = str(file_name)
-    ext = str(extension or "")
-    if ext.endswith(".gz") and not name.lower().endswith(".gz"):
-        name = name + ".gz"
-    if not (name.lower().endswith(".cef") or name.lower().endswith(".cef.gz")):
-        raise RuntimeError(f"CSA 清单文件不是 CEF: {name}")
+    if name.lower().endswith(".gz"):
+        name = name[:-3]
+    if not name.lower().endswith((".cdf", ".cdf.gz", ".cef", ".cef.gz")):
+        raise RuntimeError(f"CSA 清单文件不是支持的 CDF/CEF: {name}")
+    if not name.lower().endswith((".cdf", ".cef")):
+        raise RuntimeError(f"CSA 清单文件不是支持的 CDF/CEF: {name} ({extension})")
     return name
 
 
-def require_cef_inventory(rows: list[dict]) -> None:
-    non_cef: dict[tuple[str, str, str], int] = {}
-    examples: list[str] = []
+def file_type_from_name(file_name: str, file_type: str) -> str:
+    lower_name = file_name.lower()
+    if lower_name.endswith(".cdf"):
+        kind = "cdf"
+    elif lower_name.endswith(".cef"):
+        kind = "cef"
+    else:
+        raise RuntimeError(f"无法识别文件格式: {file_name}")
+
+    declared = str(file_type or "").strip().lower()
+    if declared and declared != kind:
+        raise RuntimeError(f"CSA 清单格式字段与文件名不一致: {file_name} ({declared})")
+    return kind
+
+
+def row_is_compressed(row: dict, file_name: str, extension: str | None) -> bool:
+    ext = str(extension or "").strip().lower()
+    compressed = str(row.get("compressed") or "").strip()
+    return file_name.lower().endswith(".gz") or ext.endswith(".gz") or compressed == "1"
+
+
+def file_version(file_name: str) -> int:
+    match = _VERSION_RE.search(file_name)
+    if not match:
+        return -1
+    return int(match.group(1))
+
+
+def row_attempt_choices(row: dict) -> list[tuple[int, int, dict, str, str, bool]]:
+    source_name = str(row["file_name"])
+    extension = row.get("extension")
+    base_name = base_inventory_filename(source_name, extension)
+    file_type = file_type_from_name(base_name, str(row.get("file_type") or ""))
+    version = file_version(base_name)
+
+    choices = [
+        (FORMAT_PRIORITY[(file_type, False)], version, row, base_name, file_type, False)
+    ]
+    if row_is_compressed(row, source_name, extension):
+        choices.append(
+            (FORMAT_PRIORITY[(file_type, True)], version, row, base_name + ".gz", file_type, True)
+        )
+    return choices
+
+
+def select_preferred_attempts(rows: list[dict]) -> list[list[tuple[dict, str, str, bool]]]:
+    grouped: dict[tuple[str, str], dict[int, tuple[int, int, dict, str, str, bool]]] = {}
 
     for row in rows:
-        dataset_id = str(row.get("dataset_id") or "")
-        file_name = str(row.get("file_name") or "")
-        file_type = str(row.get("file_type") or "").strip().lower()
-        extension = str(row.get("extension") or "").strip().lower()
-        looks_like_cef = (
-            file_type == REQUIRED_FILE_TYPE
-            and (file_name.lower().endswith(".cef") or file_name.lower().endswith(".cef.gz"))
-            and ".cef" in extension
-        )
-        if looks_like_cef:
-            continue
+        dataset_id = str(row["dataset_id"])
+        spacecraft = dataset_id.split("_", 1)[0].lower()
+        start_time = normalize_csa_time(str(row["file_start_date"]))
+        group_key = (spacecraft, start_time)
+        candidates = grouped.setdefault(group_key, {})
 
-        key = (dataset_id, file_type or "<empty>", extension or "<empty>")
-        non_cef[key] = non_cef.get(key, 0) + 1
-        if len(examples) < 4:
-            examples.append(f"{dataset_id}: {file_name} ({file_type}, {extension})")
+        for priority, version, row, final_name, file_type, gzip_output in row_attempt_choices(row):
+            current = candidates.get(priority)
+            if current is None or version > current[1]:
+                candidates[priority] = (priority, version, row, final_name, file_type, gzip_output)
 
-    if not non_cef:
-        return
-
-    summary = [
-        f"{dataset_id}: file_type={file_type}, extension={extension}, files={count}"
-        for (dataset_id, file_type, extension), count in sorted(non_cef.items())
-    ]
-    raise RuntimeError(
-        "ESA CSA 清单显示目标数据不是 CEF；拒绝下载非 CEF 文件。\n"
-        + "非 CEF 清单摘要:\n  "
-        + "\n  ".join(summary[:12])
-        + ("\n  ..." if len(summary) > 12 else "")
-        + "\n示例:\n  "
-        + "\n  ".join(examples)
-    )
+    ordered_groups: list[list[tuple[dict, str, str, bool]]] = []
+    for group_key in sorted(grouped):
+        attempts = [
+            (row, final_name, file_type, gzip_output)
+            for _priority, _version, row, final_name, file_type, gzip_output
+            in sorted(grouped[group_key].values(), key=lambda item: item[0])
+        ]
+        ordered_groups.append(attempts)
+    return ordered_groups
 
 
 def tap_query(query: str, timeout: int) -> dict:
@@ -211,6 +285,7 @@ def build_data_url(
     dataset_id: str,
     start_time: str,
     end_time: str,
+    delivery_format: str,
     gzip_output: bool,
 ) -> str:
     params = {
@@ -219,52 +294,67 @@ def build_data_url(
         "DATASET_ID": dataset_id,
         "START_DATE": normalize_csa_time(start_time),
         "END_DATE": normalize_csa_time(end_time),
-        "DELIVERY_FORMAT": DELIVERY_FORMAT,
+        "DELIVERY_FORMAT": delivery_format,
         "GZIP": "1" if gzip_output else "0",
     }
     return CSA_DATA_URL + "?" + urllib.parse.urlencode(params)
 
 
 def build_jobs(start_date: str, end_date: str, output_root: Path, timeout: int) -> list[DownloadJob]:
-    dataset_list = ", ".join(f"'{dataset_id}'" for dataset_id in DATASETS.values())
     jobs: list[DownloadJob] = []
+    rows: list[dict] = []
+    ranges = yearly_ranges(start_date, end_date)
 
-    query = f"""
-        SELECT dataset_id, file_name, file_size, file_start_date, file_end_date,
-               file_type,
-               extension, compressed
-        FROM csa.file
-        WHERE dataset_id IN ({dataset_list})
-          AND file_start_date >= '{start_date}'
-          AND file_start_date < '{end_date}'
-        ORDER BY dataset_id, file_start_date
-    """
+    # CSA TAP 会对十多年、多数据集的一次性清单查询返回 408，按数据集和年份拆小查询更稳。
+    for dataset_id in all_dataset_ids():
+        for chunk_start, chunk_end in ranges:
+            print(f"  查询清单: {dataset_id} {chunk_start[:10]} -> {chunk_end[:10]}")
+            sys.stdout.flush()
+            query = f"""
+                SELECT dataset_id, file_name, file_size, file_start_date, file_end_date,
+                       file_type,
+                       extension, compressed
+                FROM csa.file
+                WHERE dataset_id = '{dataset_id}'
+                  AND file_start_date >= '{chunk_start}'
+                  AND file_start_date < '{chunk_end}'
+                ORDER BY file_start_date
+            """
 
-    payload = tap_query(query, timeout=timeout)
-    rows = rows_from_tap(payload)
-    require_cef_inventory(rows)
+            payload = tap_query(query, timeout=timeout)
+            rows.extend(rows_from_tap(payload))
 
-    for row in rows:
-        dataset_id = str(row["dataset_id"])
-        spacecraft = dataset_id.split("_", 1)[0].lower()
-        file_type = str(row.get("file_type") or "").strip().lower()
-        final_name = cef_inventory_filename(str(row["file_name"]), row.get("extension"))
-        gzip_output = final_name.lower().endswith(".gz")
-        start_time = str(row["file_start_date"])
-        end_time = str(row["file_end_date"])
+    selected_groups = select_preferred_attempts(rows)
+
+    for attempts_data in selected_groups:
+        first_row = attempts_data[0][0]
+        spacecraft = str(first_row["dataset_id"]).split("_", 1)[0].lower()
+        start_time = str(first_row["file_start_date"])
+        end_time = str(first_row["file_end_date"])
         year_str = start_time[:4]
-        output_path = output_root / spacecraft / "efw" / "efield_GSE" / year_str / final_name
+        attempts: list[DownloadAttempt] = []
+        for row, final_name, file_type, gzip_output in attempts_data:
+            dataset_id = str(row["dataset_id"])
+            row_start_time = str(row["file_start_date"])
+            row_end_time = str(row["file_end_date"])
+            output_path = output_root / spacecraft / "edi" / PRODUCT_DIR / year_str / final_name
+            attempts.append(
+                DownloadAttempt(
+                    dataset_id=dataset_id,
+                    file_name=final_name,
+                    file_type=file_type,
+                    output_path=output_path,
+                    url=build_data_url(dataset_id, row_start_time, row_end_time, file_type.upper(), gzip_output),
+                )
+            )
+
         jobs.append(
             DownloadJob(
-                dataset_id=dataset_id,
                 spacecraft=spacecraft,
-                file_name=final_name,
-                file_type=file_type,
                 start_time=start_time,
                 end_time=end_time,
-                expected_size=int(row.get("file_size") or 0),
-                output_path=output_path,
-                url=build_data_url(dataset_id, start_time, end_time, gzip_output),
+                expected_size=int(first_row.get("file_size") or 0),
+                attempts=tuple(attempts),
             )
         )
 
@@ -289,73 +379,94 @@ def read_payload_prefix(path: Path, size: int = 4096) -> bytes:
 
 
 def validate_download(path: Path, expected_file_type: str, response_filename: str | None = None) -> None:
-    if expected_file_type.lower() != REQUIRED_FILE_TYPE:
-        raise RuntimeError(f"内部错误：预期下载格式不是 CEF: {expected_file_type}")
-    if response_filename and ".cef" not in response_filename.lower():
-        raise RuntimeError(f"服务器响应文件名不是 CEF: {response_filename}")
+    expected = expected_file_type.lower()
+    if expected not in {"cdf", "cef"}:
+        raise RuntimeError(f"内部错误：预期下载格式不是 CDF/CEF: {expected_file_type}")
+    if response_filename and f".{expected}" not in response_filename.lower():
+        raise RuntimeError(f"服务器响应文件名不是 {expected.upper()}: {response_filename}")
 
     prefix = read_payload_prefix(path)
     prefix_upper = prefix.upper()
 
     if prefix.lstrip().startswith((b"<html", b"<!doctype", b"<?xml")):
-        raise RuntimeError("服务器返回错误页，不是 CEF 文件")
-    if not (
+        raise RuntimeError(f"服务器返回错误页，不是 {expected.upper()} 文件")
+
+    if expected == "cef":
+        if not (
+            b"CEF ASCII FILE" in prefix_upper
+            or b"CSA MERGED CEF FILE" in prefix_upper
+            or (b"FILE_FORMAT_VERSION" in prefix_upper and b"CEF" in prefix_upper)
+        ):
+            raise RuntimeError("服务器返回内容不像 CEF 文件")
+    elif (
         b"CEF ASCII FILE" in prefix_upper
         or b"CSA MERGED CEF FILE" in prefix_upper
         or (b"FILE_FORMAT_VERSION" in prefix_upper and b"CEF" in prefix_upper)
     ):
-        raise RuntimeError("服务器返回内容不像 CEF 文件")
+        raise RuntimeError("服务器返回 CEF 文件，但当前任务期望 CDF")
 
 
 def download_one(job: DownloadJob, retries: int, timeout: int) -> DownloadResult:
-    if job.output_path.exists():
-        size = job.output_path.stat().st_size
-        return DownloadResult("skipped", job.file_name, job.output_path, size, "已存在")
+    for attempt in job.attempts:
+        if attempt.output_path.exists():
+            size = attempt.output_path.stat().st_size
+            return DownloadResult("skipped", attempt.file_name, attempt.output_path, size, "已存在")
 
-    job.output_path.parent.mkdir(parents=True, exist_ok=True)
-    part_path = job.output_path.with_name(job.output_path.name + ".part")
+    first_attempt = job.attempts[0]
     last_error = ""
 
-    for attempt in range(1, retries + 1):
-        resume_from = part_path.stat().st_size if part_path.exists() else 0
-        headers = {"User-Agent": USER_AGENT}
-        if resume_from:
-            headers["Range"] = f"bytes={resume_from}-"
+    for download_attempt in job.attempts:
+        download_attempt.output_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path = download_attempt.output_path.with_name(download_attempt.output_path.name + ".part")
 
-        request = urllib.request.Request(job.url, headers=headers)
-        mode = "ab" if resume_from else "wb"
+        for attempt_index in range(1, retries + 1):
+            resume_from = part_path.stat().st_size if part_path.exists() else 0
+            headers = {"User-Agent": USER_AGENT}
+            if resume_from:
+                headers["Range"] = f"bytes={resume_from}-"
 
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                status = response.getcode()
-                content_type = response.headers.get("Content-Type", "")
-                response_filename = response.headers.get("Content-Disposition", "")
+            request = urllib.request.Request(download_attempt.url, headers=headers)
+            mode = "ab" if resume_from else "wb"
 
-                if resume_from and status == 200:
-                    mode = "wb"
-                    resume_from = 0
-                elif status not in (200, 206):
-                    raise RuntimeError(f"HTTP {status}")
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    status = response.getcode()
+                    content_type = response.headers.get("Content-Type", "")
+                    response_filename = response.headers.get("Content-Disposition", "")
 
-                if "text/html" in content_type.lower():
-                    preview = response.read(1000).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"服务器返回 HTML: {preview[:200]}")
+                    if resume_from and status == 200:
+                        mode = "wb"
+                        resume_from = 0
+                    elif status not in (200, 206):
+                        raise RuntimeError(f"HTTP {status}")
 
-                with part_path.open(mode) as handle:
-                    shutil.copyfileobj(response, handle, length=CHUNK_SIZE)
+                    if "text/html" in content_type.lower():
+                        preview = response.read(1000).decode("utf-8", errors="replace")
+                        raise RuntimeError(f"服务器返回 HTML: {preview[:200]}")
 
-            validate_download(part_path, job.file_type, response_filename)
-            part_path.replace(job.output_path)
-            size = job.output_path.stat().st_size
-            return DownloadResult("downloaded", job.file_name, job.output_path, size, "下载完成")
+                    with part_path.open(mode) as handle:
+                        shutil.copyfileobj(response, handle, length=CHUNK_SIZE)
 
-        except Exception as exc:
-            last_error = str(exc)
-            if attempt < retries:
-                sleep_s = min(60, 2 ** attempt) + random.uniform(0.0, 1.0)
-                time.sleep(sleep_s)
+                validate_download(part_path, download_attempt.file_type, response_filename)
+                part_path.replace(download_attempt.output_path)
+                size = download_attempt.output_path.stat().st_size
+                return DownloadResult(
+                    "downloaded",
+                    download_attempt.file_name,
+                    download_attempt.output_path,
+                    size,
+                    "下载完成",
+                )
 
-    return DownloadResult("failed", job.file_name, job.output_path, 0, last_error)
+            except Exception as exc:
+                last_error = f"{download_attempt.file_name}: {exc}"
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 404):
+                    break
+                if attempt_index < retries:
+                    sleep_s = min(60, 2 ** attempt_index) + random.uniform(0.0, 1.0)
+                    time.sleep(sleep_s)
+
+    return DownloadResult("failed", first_attempt.file_name, first_attempt.output_path, 0, last_error)
 
 
 def print_inventory(jobs: list[DownloadJob], output_root: Path) -> None:
@@ -364,13 +475,13 @@ def print_inventory(jobs: list[DownloadJob], output_root: Path) -> None:
     print(f"清单文件数: {len(jobs)}，TAP 原始文件体积估计: {human_bytes(total_size)}")
     for spacecraft in sorted(DATASETS):
         count = sum(1 for job in jobs if job.spacecraft == spacecraft)
-        target_dir = output_root / spacecraft / "efw" / "efield_GSE" / "[年份]"
+        target_dir = output_root / spacecraft / "edi" / PRODUCT_DIR / "[年份]"
         print(f"  {spacecraft}: {count} 个文件 -> {target_dir}")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="下载 ESA CSA Cluster C1-C4 2008 EFW GSE 4-sec electric field 数据。"
+        description="下载 ESA CSA Cluster EDI spin-resolution electron drift velocity/electric field 数据。"
     )
     # 时间范围在代码顶部配置
     parser.add_argument(
@@ -405,7 +516,8 @@ def main() -> int:
     else:
         print("保留代理环境变量")
 
-    print("CSA 数据集: " + ", ".join(DATASETS.values()))
+    print("CSA 数据集: " + ", ".join(all_dataset_ids()))
+    print("格式优先级: .cdf -> .cdf.gz -> .cef -> .cef.gz")
     print(f"时间范围: {START_DATE} 至 {END_DATE}")
     print("正在查询 CSA TAP 文件清单...")
     sys.stdout.flush()
@@ -427,7 +539,7 @@ def main() -> int:
     if args.dry_run:
         print("dry-run：不下载文件。")
         for job in jobs[:8]:
-            print(f"  {job.spacecraft} {job.start_time} -> {job.output_path}")
+            print(f"  {job.spacecraft} {job.start_time} -> {job.attempts[0].output_path}")
         return 0
 
     print(f"开始下载：最多 {args.workers} 并行，每个文件最多重试 {args.retries} 次")
