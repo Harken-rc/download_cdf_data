@@ -24,19 +24,20 @@ python mms_pyspedas_download.py --verify --chunk-months 6
 
 ### `mms_organize_by_filename.py`
 
-按照 MMS 文件名中的探测器、仪器、数据率、level、产品和日期整理本地散放文件。目标路径为：
+按照 MMS 文件名中的日期，把产品目录下所有年份、月份目录中的文件整理到日目录。目标路径为：
 
 ```text
-<output-root>/<spacecraft>/<instrument>/<data-rate>/<level>/<datatype>/YYYY/MM/DD/<filename>
+<product-dir>/YYYY/MM/DD/<filename>
 ```
 
-脚本会递归扫描 `--source-dir`，自动跳过无法识别的文件名；同一逻辑文件存在多个版本时，会保留高版本并清理低版本。
+脚本会扫描 `--product-dir` 下的 `YYYY/MM` 月目录，自动跳过无法识别的文件名；默认只预览，不实际移动。确认输出无误后加 `--apply` 执行移动。
 
 常用场景：
 
 ```bash
-python mms_organize_by_filename.py --dry-run
-python mms_organize_by_filename.py --source-dir /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2019 --output-root /mnt/g/data/mms
+python mms_organize_by_filename.py
+python mms_organize_by_filename.py --apply
+python mms_organize_by_filename.py --product-dir /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms --apply
 ```
 
 ### `cluster_csa_efw_gse_2008_download.py`
@@ -64,5 +65,5 @@ python unzip_cluster_data.py --source-dir /Volumes/KIOXIA/database/data/cluster 
 ## 建议流程
 
 1. 先用下载脚本的 `--dry-run` 或小时间范围确认路径和文件清单。
-2. 下载完成后，如果文件散落在年或月目录下，用 `mms_organize_by_filename.py --dry-run` 预览整理结果。
-3. 确认无误后再取消 `--dry-run` 执行实际移动。
+2. 下载完成后，如果文件散落在月目录下，用 `mms_organize_by_filename.py` 预览整理结果。
+3. 确认无误后再加 `--apply` 执行实际移动。
