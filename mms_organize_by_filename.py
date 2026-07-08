@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""
-把 MMS 月目录里的 CDF 文件按文件名日期整理到日目录。
+r"""
+把 MMS CDF 文件按文件名提取的日期递归整理到 YYYY/MM/DD 目录。
 
 你的 Windows 路径:
-  G:\\data\\mms\\mms2\\fpi\\brst\\l2\\des-moms
+  G:\data\mms\mms2\fpi\brst\l2\des-moms
 
 在 WSL/Linux 里对应:
   /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms
 
-脚本会遍历该产品目录下所有年份和月份目录，例如:
-  /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2019/05
-  /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2020/12
+脚本会递归扫描该产品目录下的所有 CDF 文件（无视层级），例如:
+  /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2019/05/...
 
 示例文件:
-  2019/05/mms2_fpi_brst_l2_des-moms_20190502151023_v3.4.0.cdf
+  mms2_fpi_brst_l2_des-moms_20190502151023_v3.4.0.cdf
 
-会移动到:
-  2019/05/02/mms2_fpi_brst_l2_des-moms_20190502151023_v3.4.0.cdf
+会自动移动至:
+  /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2019/05/02/mms2_fpi_brst_l2_des-moms_20190502151023_v3.4.0.cdf
 
 默认只预览；确认无误后加 --apply 才会实际移动。
 """
@@ -38,7 +37,7 @@ else:
     DEFAULT_PRODUCT_DIR = Path("/mnt/g/data/mms/mms2/fpi/brst/l2/des-moms")
 
 FILENAME_DATE_RE = re.compile(
-    r"_(?P<date>\d{8})\d{0,6}_v\d+(?:\.\d+)*\.(?:cdf|cdf\.gz)$",
+    r"_(?P<date>\d{8})\d{0,6}_.*\.cdf(?:\.gz)?$",
     re.IGNORECASE,
 )
 
@@ -60,42 +59,32 @@ def parse_filename_date(filename: str) -> datetime | None:
         return None
 
 
-def is_year_dir(path: Path) -> bool:
-    return path.is_dir() and re.fullmatch(r"\d{4}", path.name) is not None
-
-
-def is_month_dir(path: Path) -> bool:
-    if not path.is_dir() or re.fullmatch(r"\d{1,2}", path.name) is None:
-        return False
-    month = int(path.name)
-    return 1 <= month <= 12
-
-
 def collect_move_plans(product_dir: Path) -> tuple[list[MovePlan], int, int]:
     plans: list[MovePlan] = []
     scanned = 0
     skipped_bad_name = 0
 
-    for year_dir in sorted(product_dir.iterdir()):
-        if not is_year_dir(year_dir):
+    # 递归扫描所有匹配的文件
+    for source in product_dir.rglob("*"):
+        if not source.is_file():
+            continue
+            
+        name_lower = source.name.lower()
+        if not (name_lower.endswith(".cdf") or name_lower.endswith(".cdf.gz")):
             continue
 
-        for month_dir in sorted(year_dir.iterdir()):
-            if not is_month_dir(month_dir):
-                continue
+        scanned += 1
+        file_date = parse_filename_date(source.name)
+        if file_date is None:
+            skipped_bad_name += 1
+            continue
 
-            for source in sorted(month_dir.iterdir()):
-                if not source.is_file():
-                    continue
-
-                scanned += 1
-                file_date = parse_filename_date(source.name)
-                if file_date is None:
-                    skipped_bad_name += 1
-                    continue
-
-                destination = month_dir / f"{file_date.day:02d}" / source.name
-                plans.append(MovePlan(source=source, destination=destination))
+        year_str = f"{file_date.year:04d}"
+        month_str = f"{file_date.month:02d}"
+        day_str = f"{file_date.day:02d}"
+        
+        destination = product_dir / year_str / month_str / day_str / source.name
+        plans.append(MovePlan(source=source, destination=destination))
 
     return plans, scanned, skipped_bad_name
 
