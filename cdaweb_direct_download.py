@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import html
+import io
 import logging
 import random
 import re
@@ -15,14 +17,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
 try:
-    from config import DOWNLOAD_OPTIONS, dataNameDict
+    from config import DOWNLOAD_OPTIONS, DOWNLOAD_REQUEST
 except Exception as exc:
     print(f"ERROR: 无法读取 config.py: {exc}", file=sys.stderr)
     raise
@@ -36,6 +38,7 @@ ALLOWED_FILE_SUFFIXES = (
     ".cdf.gz",
     ".cef",
     ".cef.gz",
+    ".tgz",
 )
 
 HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
@@ -53,6 +56,10 @@ class ResolveError(RuntimeError):
 
 class AmbiguityError(ResolveError):
     """目标路径匹配到多个远程候选。"""
+
+
+class DateTargetUnavailable(ResolveError):
+    """请求的年份或月份超出远程实际可用范围。"""
 
 
 class SourceUnavailable(ResolveError):
@@ -82,6 +89,8 @@ class UserTarget:
     user_path: str
     year: str | None
     month: str | None
+    start_date: date | None = None
+    end_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +106,8 @@ class AlternateUrl:
     source: str
     url: str
     size: int | None
+    local_rel_path: Path | None = None
+    file_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +170,7 @@ class ResolveStats:
     remote_files: int = 0
     remote_lower_versions_skipped: int = 0
     source_unavailable: int = 0
+    skipped_date_targets: int = 0
     warnings: list[str] | None = None
 
     def add_warning(self, message: str) -> None:
@@ -290,6 +302,36 @@ def infer_year_month(filename: str, rel_parts: Iterable[str], fallback_year: str
     return fallback_year, fallback_month
 
 
+def file_date_from_name(filename: str) -> date | None:
+    match = DATE_RE.search(filename)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def target_date_bounds(target: UserTarget) -> tuple[date | None, date | None]:
+    start = target.start_date
+    end = target.end_date
+    if target.year is not None:
+        year = int(target.year)
+        if target.month is not None:
+            month = int(target.month)
+            range_start = date(year, month, 1)
+            if month == 12:
+                range_end = date(year, 12, 31)
+            else:
+                range_end = date(year, month + 1, 1) - timedelta(days=1)
+        else:
+            range_start = date(year, 1, 1)
+            range_end = date(year, 12, 31)
+        start = max(start, range_start) if start is not None else range_start
+        end = min(end, range_end) if end is not None else range_end
+    return start, end
+
+
 def parse_size_text(value: str) -> int | None:
     match = re.fullmatch(r"(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMGTP]?)", value.strip(), re.IGNORECASE)
     if not match:
@@ -375,41 +417,132 @@ def validate_options(raw: dict) -> Options:
     )
 
 
-def validate_and_expand_targets(tree: dict) -> list[UserTarget]:
+def require_text(raw: dict, field: str) -> str:
+    value = raw.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"DOWNLOAD_REQUEST['{field}'] 必须是非空字符串。")
+    return value.strip()
+
+
+def normalize_spacecraft(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        spacecraft = value.strip()
+        if not spacecraft:
+            raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 不能为空。")
+        return (spacecraft,)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 列表不能为空。")
+        spacecrafts: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 列表内必须都是非空字符串。")
+            spacecrafts.append(item.strip())
+        return tuple(spacecrafts)
+    raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 必须是字符串，或字符串列表。")
+
+
+def parse_config_date(value: object, field: str) -> date:
+    if not isinstance(value, str):
+        raise ConfigError(f"{field} 必须是 'YYYY-MM-DD' 字符串。")
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ConfigError(f"{field} 日期格式错误，应为 'YYYY-MM-DD': {value!r}") from exc
+
+
+def parse_time_range(value: object) -> tuple[date, date]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ConfigError("DOWNLOAD_REQUEST['time_range'] 必须写成 ('YYYY-MM-DD', 'YYYY-MM-DD')。")
+    start = parse_config_date(value[0], "DOWNLOAD_REQUEST['time_range'][0]")
+    end = parse_config_date(value[1], "DOWNLOAD_REQUEST['time_range'][1]")
+    if start > end:
+        raise ConfigError("DOWNLOAD_REQUEST['time_range'] 开始日期不能晚于结束日期。")
+    return start, end
+
+
+def month_targets(start: date, end: date) -> list[tuple[str, str]]:
+    cursor = date(start.year, start.month, 1)
+    last = date(end.year, end.month, 1)
+    months: list[tuple[str, str]] = []
+    while cursor <= last:
+        months.append((f"{cursor.year:04d}", f"{cursor.month:02d}"))
+        if cursor.month == 12:
+            cursor = date(cursor.year + 1, 1, 1)
+        else:
+            cursor = date(cursor.year, cursor.month + 1, 1)
+    return months
+
+
+def expand_time_range(start: date, end: date) -> list[tuple[str, str | None]]:
+    targets: list[tuple[str, str | None]] = []
+    for year in range(start.year, end.year + 1):
+        year_start = date(year, 1, 1)
+        year_end = date(year, 12, 31)
+        covered_start = max(start, year_start)
+        covered_end = min(end, year_end)
+        if covered_start == year_start and covered_end == year_end:
+            targets.append((f"{year:04d}", None))
+        else:
+            targets.extend(month_targets(covered_start, covered_end))
+    return targets
+
+
+def validate_data_tree(tree: object) -> list[tuple[str, ...]]:
     if not isinstance(tree, dict):
-        raise ConfigError("dataNameDict 必须是 dict。")
+        raise ConfigError("DOWNLOAD_REQUEST['data_tree'] 必须是 dict。")
     if not tree:
-        raise ConfigError("dataNameDict 为空，没有下载目标。")
+        raise ConfigError("DOWNLOAD_REQUEST['data_tree'] 为空，没有下载产品。")
 
-    targets: list[UserTarget] = []
+    paths: list[tuple[str, ...]] = []
 
-    def walk(node: dict, parts: list[str]) -> None:
+    def walk(node: object, parts: list[str]) -> None:
         if not isinstance(node, dict):
-            raise ConfigError(f"{'/'.join(parts)} 的值必须是 dict，叶子节点请写 {{}}。")
+            raise ConfigError(f"data_tree 中 {'/'.join(parts) or '<root>'} 的值必须是 dict，叶子节点请写 {{}}。")
         if not node:
             if not parts:
-                raise ConfigError("dataNameDict 不能只有空根节点。")
-            _prefix, year, month = split_target_date(tuple(parts))
-            if month is not None and year is None:
-                raise ConfigError(f"{'/'.join(parts)} 写了月份但没有年份。")
-            targets.append(UserTarget(tuple(parts), "/".join(parts), year, month))
+                raise ConfigError("DOWNLOAD_REQUEST['data_tree'] 不能只有空根节点。")
+            paths.append(tuple(parts))
             return
 
         for key, child in node.items():
-            if not isinstance(key, str):
-                hint = ""
-                if isinstance(key, int):
-                    hint = f" 请改成字符串，例如 \"{key:04d}\"。"
-                raise ConfigError(f"dataNameDict 中出现非字符串 key: {key!r}.{hint}")
-            if is_month_key(key) and (not parts or not is_year_key(parts[-1])):
-                raise ConfigError(f"月份 {key!r} 必须写在四位字符串年份下面。")
-            if key.isdigit() and len(key) not in (2, 4):
-                raise ConfigError(f"数字 key {key!r} 不合法；年份写四位，月份写两位。")
-            if key.isdigit() and len(key) == 2 and not is_month_key(key):
-                raise ConfigError(f"月份 {key!r} 不合法；月份必须写成 \"01\" 到 \"12\"。")
-            walk(child, parts + [key])
+            if not isinstance(key, str) or not key.strip():
+                raise ConfigError(f"data_tree 中出现非空字符串以外的 key: {key!r}")
+            clean_key = key.strip()
+            if is_year_key(clean_key) or is_month_key(clean_key) or clean_key.isdigit():
+                raise ConfigError(
+                    f"data_tree 中不再写年份/月: {clean_key!r}；请把时间写到 DOWNLOAD_REQUEST['time_range']。"
+                )
+            walk(child, parts + [clean_key])
 
     walk(tree, [])
+    return paths
+
+
+def validate_and_expand_request(request: dict) -> list[UserTarget]:
+    if not isinstance(request, dict):
+        raise ConfigError("DOWNLOAD_REQUEST 必须是 dict。")
+
+    required = {"mission", "spacecraft", "instrument", "time_range", "data_tree"}
+    missing = sorted(required - set(request))
+    if missing:
+        raise ConfigError(f"DOWNLOAD_REQUEST 缺少字段: {', '.join(missing)}")
+
+    mission = require_text(request, "mission")
+    spacecrafts = normalize_spacecraft(request["spacecraft"])
+    instrument = require_text(request, "instrument")
+    start, end = parse_time_range(request["time_range"])
+    product_paths = validate_data_tree(request["data_tree"])
+    date_parts = expand_time_range(start, end)
+
+    targets: list[UserTarget] = []
+    for spacecraft in spacecrafts:
+        for product_path in product_paths:
+            for year, month in date_parts:
+                parts = (mission, spacecraft, instrument, *product_path, year)
+                if month is not None:
+                    parts = (*parts, month)
+                targets.append(UserTarget(parts, "/".join(parts), year, month, start, end))
     return targets
 
 
@@ -530,7 +663,7 @@ class HttpDirectoryAdapter:
                 f"当前远程目录: {url}\n"
                 f"待匹配层级: {key}\n"
                 f"远程匹配到多个候选路径:\n{candidates}\n"
-                f"请把 dataNameDict 写得更具体，直到每一层只能匹配一个远程目录。"
+                f"请把 DOWNLOAD_REQUEST['data_tree'] 写得更具体，直到每一层只能匹配一个远程目录。"
             )
         return matches[0]
 
@@ -564,7 +697,14 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
                 raise ResolveError(f"{self.source} 没有找到可下载文件: {target.user_path}")
             return files
 
-        year_entry = self.match_dir(current_url, year, target.user_path)
+        try:
+            year_entry = self.match_dir(current_url, year, target.user_path)
+        except AmbiguityError:
+            raise
+        except ResolveError as exc:
+            raise DateTargetUnavailable(
+                f"{self.source} 没有请求年份 {year} 的远程目录: {target.user_path}"
+            ) from exc
         rel_parts.append(year_entry.name)
         year_url = year_entry.url
 
@@ -575,7 +715,7 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
                 rel_month = [*rel_parts, month_dirs[0].name]
                 files = self.collect_files_recursive(year_url + month_dirs[0].name + "/", mission, tuple(rel_month), target, year, month)
                 if not files:
-                    raise ResolveError(f"{self.source} 月目录没有找到可下载文件: {target.user_path}")
+                    raise DateTargetUnavailable(f"{self.source} 请求月份没有可下载文件: {target.user_path}")
                 return files
 
             direct_files = self.list_files(year_url)
@@ -583,10 +723,13 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
                 message = f"远程目录没有月份层级，已按年份 {year} 下载: {target.user_path}"
                 self.stats.add_warning(message)
                 self.logger.warning(message)
-                return self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
+                files = self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
+                if not files:
+                    raise DateTargetUnavailable(f"{self.source} 请求月份没有匹配到文件日期: {target.user_path}")
+                return files
 
             available = ", ".join(entry.name for entry in dirs[:20]) or "无子目录"
-            raise ResolveError(
+            raise DateTargetUnavailable(
                 f"远程月份目录不存在:\n用户配置路径: {target.user_path}\n"
                 f"年份目录: {year_url}\n待匹配月份: {month}\n可用候选: {available}"
             )
@@ -599,12 +742,12 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
             for entry in month_dirs:
                 files.extend(self.collect_files_recursive(entry.url, mission, tuple([*rel_parts, entry.name]), target, year, entry.name))
             if not files:
-                raise ResolveError(f"{self.source} 年目录下的月份目录没有可下载文件: {target.user_path}")
+                raise DateTargetUnavailable(f"{self.source} 请求年份没有可下载文件: {target.user_path}")
             return files
 
         files = self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
         if not files:
-            raise ResolveError(f"{self.source} 年目录没有找到可下载文件: {target.user_path}")
+            raise DateTargetUnavailable(f"{self.source} 请求年份没有可下载文件: {target.user_path}")
         return files
 
     def collect_files_recursive(
@@ -631,6 +774,15 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
                         fallback_month,
                     )
                 )
+                continue
+
+            file_day = file_date_from_name(entry.name)
+            if (
+                file_day is not None
+                and target.start_date is not None
+                and target.end_date is not None
+                and not (target.start_date <= file_day <= target.end_date)
+            ):
                 continue
 
             year, month = infer_year_month(entry.name, rel_parts, fallback_year, fallback_month)
@@ -679,12 +831,133 @@ class MmsOfficialSourceAdapter(GenericHttpSourceAdapter):
         return f"{self.root_url.rstrip('/')}/"
 
 
+CSA_PRODUCT_MAP = {
+    ("efw", "efield_3dvect_spinreso_l3_inertialframe"): "CP_EFW_L3_E3D_INERT",
+    ("efw", "driftvelo_3dvect_spinreso_l3_inertialframe"): "CP_EFW_L3_V3D_INERT",
+}
+
+
+def csa_time_text(value: str) -> str:
+    match = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})", value)
+    if match:
+        return f"{match.group(1)}T{match.group(2)}.000Z"
+    return value
+
+
+def csa_download_url(dataset_id: str, start_time: str, end_time: str) -> str:
+    query = urllib.parse.urlencode({
+        "DATASET_ID": dataset_id,
+        "retrieval_type": "PRODUCT",
+        "retrieval_access": "DIRECT",
+        "START_DATE": csa_time_text(start_time),
+        "END_DATE": csa_time_text(end_time),
+    })
+    return f"https://csa.esac.esa.int/csa-sl-tap/data?{query}"
+
+
+def csa_archive_name(file_name: str) -> str:
+    return f"{strip_data_suffix(file_name)}.tgz"
+
+
+class EsaCsaSourceAdapter:
+    source = "official"
+    tap_url = "https://csa.esac.esa.int/csa-sl-tap/tap/sync"
+
+    def __init__(self, options: Options, stats: ResolveStats, logger: logging.Logger) -> None:
+        self.options = options
+        self.stats = stats
+        self.logger = logger
+
+    def dataset_id_for(self, spacecraft: str, instrument: str, product_parts: tuple[str, ...]) -> str:
+        if not re.fullmatch(r"c[1-4]", spacecraft.lower()):
+            raise SourceUnavailable(f"CSA official 只支持 Cluster C1-C4，当前是 {spacecraft!r}。")
+        product_key = "/".join(product_parts).lower()
+        suffix = CSA_PRODUCT_MAP.get((instrument.lower(), product_key))
+        if suffix is None:
+            raise SourceUnavailable(f"CSA official 尚未配置产品映射: {instrument}/{'/'.join(product_parts)}")
+        return f"{spacecraft.upper()}_{suffix}"
+
+    def fetch_csv(self, query: str) -> list[dict[str, str]]:
+        url = f"{self.tap_url}?{urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query})}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}),
+                                        timeout=self.options.timeout_seconds) as response:
+                text = response.read().decode("utf-8", errors="replace")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            raise SourceUnavailable(f"CSA TAP 查询失败: {exc}") from exc
+        if text.lstrip().startswith("<"):
+            raise SourceUnavailable(f"CSA TAP 返回非 CSV 响应: {text[:160]}")
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
+        mission = target.parts[0].lower()
+        if mission != "cluster":
+            raise SourceUnavailable("ESA CSA official 适配器只支持 cluster。")
+
+        path_parts, _year, _month = split_target_date(target.parts[1:])
+        if len(path_parts) < 3:
+            raise ResolveError(f"CSA official 目标路径层级不足: {target.user_path}")
+        spacecraft = path_parts[0]
+        instrument = path_parts[1]
+        product_parts = path_parts[2:]
+        dataset_id = self.dataset_id_for(spacecraft, instrument, product_parts)
+        start, end = target_date_bounds(target)
+        if start is None or end is None:
+            raise ResolveError(f"CSA official 需要明确的下载日期范围: {target.user_path}")
+
+        query = (
+            "SELECT file_oid,dataset_id,file_name,file_path,file_size,file_start_date,file_end_date,logical_file_id "
+            "FROM csa.file "
+            f"WHERE dataset_id='{dataset_id}' "
+            f"AND file_start_date <= '{end:%Y-%m-%d}T23:59:59' "
+            f"AND file_end_date >= '{start:%Y-%m-%d}T00:00:00' "
+            "ORDER BY file_start_date,file_name"
+        )
+        rows = self.fetch_csv(query)
+        self.stats.remote_dirs += 1
+        files: list[RemoteFile] = []
+        local_parts = (mission, *path_parts, *(part for part in (target.year, target.month) if part is not None))
+
+        for row in rows:
+            original_name = row.get("file_name", "").strip()
+            file_start = row.get("file_start_date", "").strip()
+            file_end = row.get("file_end_date", "").strip()
+            if not original_name or not file_start or not file_end:
+                continue
+            archive_name = csa_archive_name(original_name)
+            version_text, version = parse_version(archive_name)
+            logical_key = (*local_parts, logical_base_name(original_name))
+            files.append(
+                RemoteFile(
+                    source=self.source,
+                    mission=mission,
+                    spacecraft=spacecraft,
+                    user_path=target.user_path,
+                    resolved_remote_dir=self.tap_url,
+                    remote_url=csa_download_url(dataset_id, file_start, file_end),
+                    local_rel_path=Path(*local_parts) / archive_name,
+                    file_name=archive_name,
+                    year=target.year,
+                    month=target.month,
+                    version_text=version_text,
+                    version=version,
+                    size=None,
+                    logical_key=logical_key,
+                )
+            )
+        if not files:
+            raise DateTargetUnavailable(f"CSA official 请求时间没有可下载文件: {target.user_path}")
+        return files
+
+
 def adapter_for(source: str, mission: str, options: Options, stats: ResolveStats,
                 logger: logging.Logger):
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
     if source == "official" and mission == "mms":
         return MmsOfficialSourceAdapter(options, stats, logger)
+    if source == "official" and mission == "cluster":
+        return EsaCsaSourceAdapter(options, stats, logger)
     raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
 
 
@@ -715,6 +988,8 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
         mission = target.parts[0].lower()
         primary_files: list[RemoteFile] | None = None
         primary_source: str | None = None
+        date_errors: list[str] = []
+        resolve_errors: list[str] = []
         errors: list[str] = []
 
         # 先按 source_priority 找主数据源。默认顺序是 CDAWeb -> official。
@@ -724,12 +999,18 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
                 files = select_latest_remote(adapter.resolve_target(target), stats)
             except AmbiguityError:
                 raise
+            except DateTargetUnavailable as exc:
+                date_errors.append(f"{source}: {exc}")
+                errors.append(f"{source}: {exc}")
+                logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
+                continue
             except SourceUnavailable as exc:
                 stats.source_unavailable += 1
                 errors.append(f"{source}: {exc}")
                 logger.warning("source unavailable for %s: %s", target.user_path, exc)
                 continue
             except ResolveError as exc:
+                resolve_errors.append(f"{source}: {exc}")
                 errors.append(f"{source}: {exc}")
                 logger.warning("resolve failed for %s: %s", target.user_path, exc)
                 continue
@@ -740,6 +1021,13 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
                 break
 
         if primary_files is None or primary_source is None:
+            if date_errors and not resolve_errors:
+                stats.skipped_date_targets += 1
+                message = f"请求时间超出远程实际可用范围，已跳过: {target.user_path}"
+                if stats.skipped_date_targets <= 5:
+                    stats.add_warning(message)
+                logger.warning("%s; %s", message, " | ".join(date_errors))
+                continue
             details = "\n".join(errors)
             raise ResolveError(f"所有数据源都无法解析目标路径: {target.user_path}\n{details}")
 
@@ -756,7 +1044,7 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
                 continue
             for item in alternate_files:
                 alternate_by_key.setdefault(item.logical_key, []).append(
-                    AlternateUrl(item.source, item.remote_url, item.size)
+                    AlternateUrl(item.source, item.remote_url, item.size, item.local_rel_path, item.file_name)
                 )
 
         for item in primary_files:
@@ -940,18 +1228,25 @@ class SourceHealth:
         self.threshold = threshold
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
+        self._disabled: set[str] = set()
 
-    def should_failover(self, source: str) -> bool:
+    def is_disabled(self, source: str) -> bool:
         with self._lock:
-            return self._failures.get(source, 0) >= self.threshold
+            return source in self._disabled
 
-    def record_failure(self, source: str) -> None:
+    def record_failure(self, source: str) -> bool:
         with self._lock:
-            self._failures[source] = self._failures.get(source, 0) + 1
+            failures = self._failures.get(source, 0) + 1
+            self._failures[source] = failures
+            if failures >= self.threshold and source not in self._disabled:
+                self._disabled.add(source)
+                return True
+            return False
 
     def record_success(self, source: str) -> None:
         with self._lock:
-            self._failures[source] = 0
+            if source not in self._disabled:
+                self._failures[source] = 0
 
 
 class ProgressState:
@@ -994,6 +1289,7 @@ def download_from_url(
     options: Options,
     console: Console,
     logger: logging.Logger,
+    attempt_limit: int | None = None,
 ) -> int:
     task.local_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1002,7 +1298,8 @@ def download_from_url(
 
     # 所有下载先写 .part；只有大小校验通过后才替换为最终文件。
     part_path = task.temp_path
-    for attempt in range(1, options.max_retries + 1):
+    max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
+    for attempt in range(1, max_attempts + 1):
         resume_from = part_path.stat().st_size if options.resume and part_path.exists() else 0
         if expected_size is not None and resume_from > expected_size:
             resume_from = 0
@@ -1055,9 +1352,9 @@ def download_from_url(
             wait = retry_wait(attempt)
 
         logger.warning("download failed source=%s attempt=%s file=%s error=%s", source, attempt, task.file_name, message)
-        if attempt >= options.max_retries or not retriable:
+        if attempt >= max_attempts or not retriable:
             raise RuntimeError(message)
-        console.print(f"[{now_text()}] 重试 {attempt + 1}/{options.max_retries}  {task.file_name}  {message}，等待 {wait:.0f}s")
+        console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {message}，等待 {wait:.0f}s")
         time.sleep(wait)
 
     raise RuntimeError("超过最大重试次数")
@@ -1089,36 +1386,55 @@ def execute_task(
                 message=task.skip_reason,
             )
 
-        # 单文件先试主 URL；主 URL 重试耗尽后再试 official 备用 URL。
         sources: list[AlternateUrl] = [AlternateUrl(task.source, task.remote_url, task.size)]
         sources.extend(task.alternate_urls)
-        if task.source == "cdaweb" and task.alternate_urls and source_health.should_failover("cdaweb"):
-            sources = [*task.alternate_urls, AlternateUrl(task.source, task.remote_url, task.size)]
-            console.print(f"[{now_text()}] 源切换  CDAWeb -> official  原因: CDAWeb 连续失败达到阈值")
+        sources = [candidate for candidate in sources if not source_health.is_disabled(candidate.source)]
+        if not sources:
+            return DownloadResult(
+                status="failed",
+                file_name=task.file_name,
+                user_path=task.user_path,
+                source=task.source,
+                failed=1,
+                duration_seconds=time.time() - start,
+                message="所有候选数据源都已被禁用",
+            )
 
         last_error = ""
-        switched = 0
+        switched = 1 if sources[0].source != task.source else 0
         for index, candidate in enumerate(sources):
             if index > 0:
                 switched = 1
                 console.print(f"[{now_text()}] 源切换  {sources[index - 1].source} -> {candidate.source}  原因: 前一数据源下载失败")
                 logger.warning("source switch file=%s from=%s to=%s", task.file_name, sources[index - 1].source, candidate.source)
+            candidate_task = task
+            if candidate.local_rel_path is not None and candidate.file_name is not None:
+                local_path = options.download_dir / candidate.local_rel_path
+                candidate_task = replace(
+                    task,
+                    local_path=local_path,
+                    temp_path=local_path.with_name(local_path.name + ".part"),
+                    file_name=candidate.file_name,
+                    size=candidate.size,
+                )
+            expected_size = candidate.size if candidate.size is not None else candidate_task.size
             try:
                 written = download_from_url(
-                    task,
+                    candidate_task,
                     candidate.url,
-                    candidate.size if candidate.size is not None else task.size,
+                    expected_size,
                     candidate.source,
                     options,
                     console,
                     logger,
+                    1 if index < len(sources) - 1 else None,
                 )
                 source_health.record_success(candidate.source)
-                removed = remove_lower_versions(task.replace_candidates, logger) if options.overwrite_lower_version else 0
+                removed = remove_lower_versions(candidate_task.replace_candidates, logger) if options.overwrite_lower_version else 0
                 return DownloadResult(
                     status="downloaded",
-                    file_name=task.file_name,
-                    user_path=task.user_path,
+                    file_name=candidate_task.file_name,
+                    user_path=candidate_task.user_path,
                     source=candidate.source,
                     bytes_written=written,
                     downloaded=1,
@@ -1130,8 +1446,11 @@ def execute_task(
                 )
             except Exception as exc:
                 last_error = str(exc)
-                source_health.record_failure(candidate.source)
-                logger.error("source failed file=%s source=%s error=%s", task.file_name, candidate.source, exc)
+                disabled_now = source_health.record_failure(candidate.source)
+                if disabled_now:
+                    console.print(f"[{now_text()}] 全局切源  {candidate.source} 已禁用，后续文件不再优先尝试该源")
+                    logger.warning("source disabled globally source=%s file=%s error=%s", candidate.source, candidate_task.file_name, exc)
+                logger.error("source failed file=%s source=%s error=%s", candidate_task.file_name, candidate.source, exc)
                 continue
 
         return DownloadResult(
@@ -1181,6 +1500,7 @@ def print_download_summary(
     console.print(f"  数据源: {', '.join(sorted(set(primary_sources))) or '无'}")
     console.print(f"  远程目录: {stats.remote_dirs}")
     console.print(f"  远程文件: {plan.total_remote_files}")
+    console.print(f"  超出远程实际时间跳过目标: {stats.skipped_date_targets}")
     console.print(f"  本地已存在完整文件: {plan.skipped_existing}")
     console.print(f"  本地已有高版本跳过: {plan.skipped_newer_exists}")
     console.print(f"  overwrite_lower_version=False 跳过: {plan.skipped_lower_version_policy}")
@@ -1236,49 +1556,64 @@ def run_downloads(
     completed = 0
     downloaded_bytes = 0
 
+    task_iter = iter(tasks)
+
+    def submit_next(pool: ThreadPoolExecutor, pending: dict) -> bool:
+        try:
+            task = next(task_iter)
+        except StopIteration:
+            return False
+        future = pool.submit(execute_task, task, options, source_health, progress, console, logger)
+        pending[future] = task
+        return True
+
     with ThreadPoolExecutor(max_workers=options.max_concurrent) as pool:
-        futures = {
-            pool.submit(execute_task, task, options, source_health, progress, console, logger): task
-            for task in tasks
-        }
-        for future in as_completed(futures):
-            result = future.result()
-            completed += 1
-            counts["downloaded"] += result.downloaded
-            counts["skipped"] += result.skipped
-            counts["failed"] += result.failed
-            counts["replaced"] += result.replaced
-            counts["removed_lower"] += result.removed_lower
-            counts["switched_source"] += result.switched_source
-            if result.downloaded:
-                downloaded_bytes += result.bytes_written
-            if result.failed:
-                failures.append(result)
+        pending: dict = {}
+        for _ in range(min(options.max_concurrent, total)):
+            submit_next(pool, pending)
 
-            elapsed = max(time.time() - start_time, 0.001)
-            avg_speed = downloaded_bytes / elapsed
-            eta = None
-            if completed > 0:
-                eta = elapsed / completed * (total - completed)
-            current_speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 and result.downloaded else 0.0
+        while pending:
+            done, _pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                pending.pop(future)
+                result = future.result()
+                completed += 1
+                counts["downloaded"] += result.downloaded
+                counts["skipped"] += result.skipped
+                counts["failed"] += result.failed
+                counts["replaced"] += result.replaced
+                counts["removed_lower"] += result.removed_lower
+                counts["switched_source"] += result.switched_source
+                if result.downloaded:
+                    downloaded_bytes += result.bytes_written
+                if result.failed:
+                    failures.append(result)
 
-            if result.status == "downloaded":
-                console.print(
-                    f"[{now_text()}] 下载完成  {result.file_name}  "
-                    f"{human_bytes(result.bytes_written)}  {human_bytes(current_speed)}/s"
-                )
-            elif result.status == "skipped":
-                console.print(f"[{now_text()}] 已存在跳过  {result.file_name}  {result.message}")
-            else:
-                console.print(f"[{now_text()}] 下载失败  {result.file_name}  {result.message}")
+                elapsed = max(time.time() - start_time, 0.001)
+                avg_speed = downloaded_bytes / elapsed
+                eta = None
+                if completed > 0:
+                    eta = elapsed / completed * (total - completed)
+                current_speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 and result.downloaded else 0.0
 
-            if options.progress:
-                console.print(
-                    f"[运行] {completed}/{total} 完成 | 下载 {counts['downloaded']} "
-                    f"跳过 {counts['skipped']} 失败 {counts['failed']} | "
-                    f"已下载 {human_bytes(downloaded_bytes)} | 当前 {human_bytes(current_speed)}/s "
-                    f"平均 {human_bytes(avg_speed)}/s ETA {human_eta(eta)} | 活跃: {progress.active_text()}"
-                )
+                if result.status == "downloaded":
+                    console.print(
+                        f"[{now_text()}] 下载完成  {result.file_name}  "
+                        f"{human_bytes(result.bytes_written)}  {human_bytes(current_speed)}/s"
+                    )
+                elif result.status == "skipped":
+                    console.print(f"[{now_text()}] 已存在跳过  {result.file_name}  {result.message}")
+                else:
+                    console.print(f"[{now_text()}] 下载失败  {result.file_name}  {result.message}")
+
+                if options.progress:
+                    console.print(
+                        f"[运行] {completed}/{total} 完成 | 下载 {counts['downloaded']} "
+                        f"跳过 {counts['skipped']} 失败 {counts['failed']} | "
+                        f"已下载 {human_bytes(downloaded_bytes)} | 当前 {human_bytes(current_speed)}/s "
+                        f"平均 {human_bytes(avg_speed)}/s ETA {human_eta(eta)} | 活跃: {progress.active_text()}"
+                    )
+                submit_next(pool, pending)
 
     console.print()
     console.print("全部完成:")
@@ -1315,7 +1650,7 @@ def main() -> int:
 
     try:
         options = validate_options(DOWNLOAD_OPTIONS)
-        targets = validate_and_expand_targets(dataNameDict)
+        targets = validate_and_expand_request(DOWNLOAD_REQUEST)
         print_config_summary(options, console)
         print_target_summary(targets, console)
 
