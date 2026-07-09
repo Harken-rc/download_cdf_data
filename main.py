@@ -351,9 +351,9 @@ def parse_size_text(value: str) -> int | None:
     match = re.fullmatch(r"(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMGTP]?)", value.strip(), re.IGNORECASE)
     if not match:
         return None
-    number = float(match.group("num"))
-    units = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
-    return int(number * units[match.group("unit").upper()])
+    if match.group("unit") or "." in match.group("num"):
+        return None
+    return int(match.group("num"))
 
 
 def parse_size_from_listing_line(line: str, href: str) -> int | None:
@@ -1102,30 +1102,8 @@ def resolve_targets(
             details = "\n".join(errors)
             raise ResolveError(f"所有数据源都无法解析目标路径: {target.user_path}\n{details}")
 
-        # 主数据源解析成功后，再解析后续数据源作为下载阶段备用 URL。
-        priority_after_primary = options.source_priority[options.source_priority.index(primary_source) + 1 :]
-        alternate_by_key: dict[tuple[str, ...], list[AlternateUrl]] = {}
-        for source in priority_after_primary:
-            if console is not None:
-                console.print(f"{prefix}  读取备用 {source_label(source)}...")
-            try:
-                adapter = adapter_for(source, mission, options, stats, logger)
-                alternate_files = select_latest_remote(adapter.resolve_target(target), stats)
-            except (ResolveError, SourceUnavailable) as exc:
-                stats.source_unavailable += 1
-                if console is not None:
-                    console.print(f"{prefix}  备用 {source_label(source)} 不可用: {short_message(exc)}")
-                logger.warning("alternate source unavailable for %s via %s: %s", target.user_path, source, exc)
-                continue
-            if console is not None:
-                console.print(f"{prefix}  备用 {source_label(source)} 解析到 {len(alternate_files)} 个远程文件")
-            for item in alternate_files:
-                alternate_by_key.setdefault(item.logical_key, []).append(
-                    AlternateUrl(item.source, item.remote_url, item.size, item.local_rel_path, item.file_name)
-                )
-
         for item in primary_files:
-            resolved.append(replace(item, alternate_urls=tuple(alternate_by_key.get(item.logical_key, ()))))
+            resolved.append(item)
 
     stats.remote_files = len(resolved)
     return resolved, stats
@@ -1419,6 +1397,13 @@ def download_from_url(
             message = f"HTTP {exc.code}"
             retriable = is_retriable_http(exc.code)
             wait = retry_wait(attempt, exc.headers.get("Retry-After") if exc.headers else None)
+            if exc.code == 416 and resume_from:
+                try:
+                    part_path.unlink()
+                except FileNotFoundError:
+                    pass
+                message = "HTTP 416，断点位置无效，已丢弃 .part 并准备从头重下"
+                retriable = True
         except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
             message = str(exc)
             retriable = True
@@ -1465,7 +1450,9 @@ def execute_task(
 
         sources: list[AlternateUrl] = [AlternateUrl(task.source, task.remote_url, task.size)]
         sources.extend(task.alternate_urls)
-        sources = [candidate for candidate in sources if not source_health.is_disabled(candidate.source)]
+        can_switch_source = len(sources) > 1
+        if can_switch_source:
+            sources = [candidate for candidate in sources if not source_health.is_disabled(candidate.source)]
         if not sources:
             return DownloadResult(
                 status="failed",
@@ -1523,10 +1510,11 @@ def execute_task(
                 )
             except Exception as exc:
                 last_error = str(exc)
-                disabled_now = source_health.record_failure(candidate.source)
-                if disabled_now:
-                    console.print(f"[{now_text()}] 全局切源  {candidate.source} 已禁用，后续文件不再优先尝试该源")
-                    logger.warning("source disabled globally source=%s file=%s error=%s", candidate.source, candidate_task.file_name, exc)
+                if can_switch_source:
+                    disabled_now = source_health.record_failure(candidate.source)
+                    if disabled_now:
+                        console.print(f"[{now_text()}] 全局切源  {candidate.source} 已禁用，后续文件不再优先尝试该源")
+                        logger.warning("source disabled globally source=%s file=%s error=%s", candidate.source, candidate_task.file_name, exc)
                 logger.error("source failed file=%s source=%s error=%s", candidate_task.file_name, candidate.source, exc)
                 continue
 
