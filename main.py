@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
@@ -209,6 +209,30 @@ class DownloadResult:
     message: str = ""
 
 
+@dataclass
+class DownloadRunSummary:
+    total: int = 0
+    downloaded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    replaced: int = 0
+    removed_lower: int = 0
+    switched_source: int = 0
+    bytes_written: int = 0
+    failures: list[DownloadResult] = field(default_factory=list)
+
+    def add(self, other: "DownloadRunSummary") -> None:
+        self.total += other.total
+        self.downloaded += other.downloaded
+        self.skipped += other.skipped
+        self.failed += other.failed
+        self.replaced += other.replaced
+        self.removed_lower += other.removed_lower
+        self.switched_source += other.switched_source
+        self.bytes_written += other.bytes_written
+        self.failures.extend(other.failures)
+
+
 def now_text() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
@@ -222,15 +246,6 @@ def human_bytes(value: int | float | None) -> str:
             return f"{amount:.1f} {unit}"
         amount /= 1024.0
     return f"{amount:.1f} EB"
-
-
-def human_eta(seconds: float | None) -> str:
-    if seconds is None or seconds < 0:
-        return "未知"
-    seconds = int(seconds)
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def normalize_key(value: str) -> str:
@@ -475,17 +490,25 @@ def month_targets(start: date, end: date) -> list[tuple[str, str]]:
 
 
 def expand_time_range(start: date, end: date) -> list[tuple[str, str | None]]:
-    targets: list[tuple[str, str | None]] = []
-    for year in range(start.year, end.year + 1):
-        year_start = date(year, 1, 1)
-        year_end = date(year, 12, 31)
-        covered_start = max(start, year_start)
-        covered_end = min(end, year_end)
-        if covered_start == year_start and covered_end == year_end:
-            targets.append((f"{year:04d}", None))
-        else:
-            targets.extend(month_targets(covered_start, covered_end))
-    return targets
+    return list(month_targets(start, end))
+
+
+def month_bounds(year: str, month: str | None) -> tuple[date, date]:
+    year_int = int(year)
+    if month is None:
+        return date(year_int, 1, 1), date(year_int, 12, 31)
+    month_int = int(month)
+    start = date(year_int, month_int, 1)
+    if month_int == 12:
+        end = date(year_int, 12, 31)
+    else:
+        end = date(year_int, month_int + 1, 1) - timedelta(days=1)
+    return start, end
+
+
+def clipped_target_dates(start: date, end: date, year: str, month: str | None) -> tuple[date, date]:
+    target_start, target_end = month_bounds(year, month)
+    return max(start, target_start), min(end, target_end)
 
 
 def validate_data_tree(tree: object) -> list[tuple[str, ...]]:
@@ -542,7 +565,8 @@ def validate_and_expand_request(request: dict) -> list[UserTarget]:
                 parts = (mission, spacecraft, instrument, *product_path, year)
                 if month is not None:
                     parts = (*parts, month)
-                targets.append(UserTarget(parts, "/".join(parts), year, month, start, end))
+                target_start, target_end = clipped_target_dates(start, end, year, month)
+                targets.append(UserTarget(parts, "/".join(parts), year, month, target_start, target_end))
     return targets
 
 
@@ -565,6 +589,29 @@ class Console:
     def print(self, message: str = "", *, file=None) -> None:
         with self._lock:
             print(message, file=file or sys.stdout, flush=True)
+
+
+def source_label(source: str) -> str:
+    if source == "cdaweb":
+        return "CDAWeb"
+    if source == "official":
+        return "official"
+    return source
+
+
+def short_message(message: object, limit: int = 180) -> str:
+    text = " ".join(str(message).split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def target_label(target: UserTarget) -> str:
+    if target.year and target.month:
+        return f"{target.year}-{target.month}  {target.user_path}"
+    if target.year:
+        return f"{target.year}  {target.user_path}"
+    return target.user_path
 
 
 class HttpDirectoryAdapter:
@@ -980,11 +1027,21 @@ def select_latest_remote(files: list[RemoteFile], stats: ResolveStats) -> list[R
     return sorted([*passthrough, *selected.values()], key=lambda item: str(item.local_rel_path))
 
 
-def resolve_targets(targets: list[UserTarget], options: Options, logger: logging.Logger) -> tuple[list[RemoteFile], ResolveStats]:
+def resolve_targets(
+    targets: list[UserTarget],
+    options: Options,
+    logger: logging.Logger,
+    console: Console | None = None,
+    progress_start: int = 1,
+    progress_total: int | None = None,
+) -> tuple[list[RemoteFile], ResolveStats]:
     stats = ResolveStats()
     resolved: list[RemoteFile] = []
+    total_targets = progress_total if progress_total is not None else len(targets)
 
-    for target in targets:
+    for local_index, target in enumerate(targets, 1):
+        display_index = progress_start + local_index - 1
+        prefix = f"[读取 {display_index}/{total_targets}] {target_label(target)}"
         mission = target.parts[0].lower()
         primary_files: list[RemoteFile] | None = None
         primary_source: str | None = None
@@ -993,7 +1050,9 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
         errors: list[str] = []
 
         # 先按 source_priority 找主数据源。默认顺序是 CDAWeb -> official。
-        for source in options.source_priority:
+        for source_index, source in enumerate(options.source_priority):
+            if console is not None:
+                console.print(f"{prefix}  尝试 {source_label(source)}...")
             try:
                 adapter = adapter_for(source, mission, options, stats, logger)
                 files = select_latest_remote(adapter.resolve_target(target), stats)
@@ -1002,20 +1061,30 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
             except DateTargetUnavailable as exc:
                 date_errors.append(f"{source}: {exc}")
                 errors.append(f"{source}: {exc}")
+                if console is not None:
+                    console.print(f"{prefix}  {source_label(source)} 无该时间数据: {short_message(exc)}")
                 logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
                 continue
             except SourceUnavailable as exc:
                 stats.source_unavailable += 1
                 errors.append(f"{source}: {exc}")
+                next_sources = options.source_priority[source_index + 1 :]
+                fallback = "，改用 official" if source == "cdaweb" and "official" in next_sources else ""
+                if console is not None:
+                    console.print(f"{prefix}  {source_label(source)} 读取失败{fallback}: {short_message(exc)}")
                 logger.warning("source unavailable for %s: %s", target.user_path, exc)
                 continue
             except ResolveError as exc:
                 resolve_errors.append(f"{source}: {exc}")
                 errors.append(f"{source}: {exc}")
+                if console is not None:
+                    console.print(f"{prefix}  {source_label(source)} 路径解析失败: {short_message(exc)}")
                 logger.warning("resolve failed for %s: %s", target.user_path, exc)
                 continue
 
             if files:
+                if console is not None:
+                    console.print(f"{prefix}  {source_label(source)} 解析到 {len(files)} 个远程文件")
                 primary_files = files
                 primary_source = source
                 break
@@ -1026,6 +1095,8 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
                 message = f"请求时间超出远程实际可用范围，已跳过: {target.user_path}"
                 if stats.skipped_date_targets <= 5:
                     stats.add_warning(message)
+                if console is not None:
+                    console.print(f"{prefix}  请求时间无可用数据，跳过")
                 logger.warning("%s; %s", message, " | ".join(date_errors))
                 continue
             details = "\n".join(errors)
@@ -1035,13 +1106,19 @@ def resolve_targets(targets: list[UserTarget], options: Options, logger: logging
         priority_after_primary = options.source_priority[options.source_priority.index(primary_source) + 1 :]
         alternate_by_key: dict[tuple[str, ...], list[AlternateUrl]] = {}
         for source in priority_after_primary:
+            if console is not None:
+                console.print(f"{prefix}  读取备用 {source_label(source)}...")
             try:
                 adapter = adapter_for(source, mission, options, stats, logger)
                 alternate_files = select_latest_remote(adapter.resolve_target(target), stats)
             except (ResolveError, SourceUnavailable) as exc:
                 stats.source_unavailable += 1
+                if console is not None:
+                    console.print(f"{prefix}  备用 {source_label(source)} 不可用: {short_message(exc)}")
                 logger.warning("alternate source unavailable for %s via %s: %s", target.user_path, source, exc)
                 continue
+            if console is not None:
+                console.print(f"{prefix}  备用 {source_label(source)} 解析到 {len(alternate_files)} 个远程文件")
             for item in alternate_files:
                 alternate_by_key.setdefault(item.logical_key, []).append(
                     AlternateUrl(item.source, item.remote_url, item.size, item.local_rel_path, item.file_name)
@@ -1489,35 +1566,6 @@ def print_target_summary(targets: list[UserTarget], console: Console) -> None:
     console.print()
 
 
-def print_download_summary(
-    stats: ResolveStats,
-    plan: PlanSummary,
-    options: Options,
-    primary_sources: Iterable[str],
-    console: Console,
-) -> None:
-    console.print("远程解析:")
-    console.print(f"  数据源: {', '.join(sorted(set(primary_sources))) or '无'}")
-    console.print(f"  远程目录: {stats.remote_dirs}")
-    console.print(f"  远程文件: {plan.total_remote_files}")
-    console.print(f"  超出远程实际时间跳过目标: {stats.skipped_date_targets}")
-    console.print(f"  本地已存在完整文件: {plan.skipped_existing}")
-    console.print(f"  本地已有高版本跳过: {plan.skipped_newer_exists}")
-    console.print(f"  overwrite_lower_version=False 跳过: {plan.skipped_lower_version_policy}")
-    console.print(f"  需要下载: {plan.need_download}")
-    console.print(f"  需要用高版本替换: {plan.need_update}")
-    console.print(f"  有 official 备用 URL 的任务: {plan.tasks_with_alternate}")
-    console.print(f"  预计下载大小: {human_bytes(plan.total_download_bytes)}")
-    console.print(f"  下载目录: {options.download_dir}")
-    if stats.warnings:
-        console.print("  warning:")
-        for warning in stats.warnings:
-            console.print(f"    {warning}")
-    if plan.unknown_version_warnings:
-        console.print(f"  warning: {plan.unknown_version_warnings} 个本地/远程文件无法解析版本号，低版本不会被自动删除。")
-    console.print()
-
-
 def confirm_download(options: Options, dry_run: bool, yes: bool, console: Console) -> bool:
     if dry_run:
         console.print("dry-run：只解析和生成任务，不下载文件。")
@@ -1528,33 +1576,26 @@ def confirm_download(options: Options, dry_run: bool, yes: bool, console: Consol
     return answer in {"y", "yes"}
 
 
-def run_downloads(
+def execute_downloads(
     tasks: list[DownloadTask],
     options: Options,
-    log_path: Path,
     console: Console,
     logger: logging.Logger,
-) -> int:
+    source_health: SourceHealth | None = None,
+    label: str | None = None,
+) -> DownloadRunSummary:
     total = len(tasks)
+    summary = DownloadRunSummary(total=total)
     if total == 0:
         console.print("没有需要处理的下载任务。")
-        return 0
+        return summary
 
-    console.print(f"开始下载: {options.max_concurrent} 并发，每文件最多重试 {options.max_retries} 次")
-    counts = {
-        "downloaded": 0,
-        "skipped": 0,
-        "failed": 0,
-        "replaced": 0,
-        "removed_lower": 0,
-        "switched_source": 0,
-    }
-    failures: list[DownloadResult] = []
-    source_health = SourceHealth(options.source_failover_threshold)
+    prefix = f"[下载 {label}] " if label else ""
+    console.print(f"{prefix}开始: {total} 个文件，{options.max_concurrent} 并发，每文件最多重试 {options.max_retries} 次")
+    if source_health is None:
+        source_health = SourceHealth(options.source_failover_threshold)
     progress = ProgressState()
-    start_time = time.time()
     completed = 0
-    downloaded_bytes = 0
 
     task_iter = iter(tasks)
 
@@ -1578,62 +1619,174 @@ def run_downloads(
                 pending.pop(future)
                 result = future.result()
                 completed += 1
-                counts["downloaded"] += result.downloaded
-                counts["skipped"] += result.skipped
-                counts["failed"] += result.failed
-                counts["replaced"] += result.replaced
-                counts["removed_lower"] += result.removed_lower
-                counts["switched_source"] += result.switched_source
+                summary.downloaded += result.downloaded
+                summary.skipped += result.skipped
+                summary.failed += result.failed
+                summary.replaced += result.replaced
+                summary.removed_lower += result.removed_lower
+                summary.switched_source += result.switched_source
                 if result.downloaded:
-                    downloaded_bytes += result.bytes_written
+                    summary.bytes_written += result.bytes_written
                 if result.failed:
-                    failures.append(result)
+                    summary.failures.append(result)
 
-                elapsed = max(time.time() - start_time, 0.001)
-                avg_speed = downloaded_bytes / elapsed
-                eta = None
-                if completed > 0:
-                    eta = elapsed / completed * (total - completed)
                 current_speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 and result.downloaded else 0.0
 
                 if result.status == "downloaded":
                     console.print(
-                        f"[{now_text()}] 下载完成  {result.file_name}  "
-                        f"{human_bytes(result.bytes_written)}  {human_bytes(current_speed)}/s"
+                        f"[{completed}/{total}] {now_text()}  下载完成  {result.file_name}  "
+                        f"({human_bytes(result.bytes_written)}, {human_bytes(current_speed)}/s)"
                     )
                 elif result.status == "skipped":
-                    console.print(f"[{now_text()}] 已存在跳过  {result.file_name}  {result.message}")
-                else:
-                    console.print(f"[{now_text()}] 下载失败  {result.file_name}  {result.message}")
-
-                if options.progress:
                     console.print(
-                        f"[运行] {completed}/{total} 完成 | 下载 {counts['downloaded']} "
-                        f"跳过 {counts['skipped']} 失败 {counts['failed']} | "
-                        f"已下载 {human_bytes(downloaded_bytes)} | 当前 {human_bytes(current_speed)}/s "
-                        f"平均 {human_bytes(avg_speed)}/s ETA {human_eta(eta)} | 活跃: {progress.active_text()}"
+                        f"[{completed}/{total}] {now_text()}  已存在跳过  {result.file_name}  "
+                        f"({human_bytes(result.bytes_written)})"
+                    )
+                else:
+                    console.print(
+                        f"[{completed}/{total}] {now_text()}  下载失败  {result.file_name}  "
+                        f"({result.message})"
                     )
                 submit_next(pool, pending)
 
+    return summary
+
+
+def print_final_run_summary(
+    summary: DownloadRunSummary,
+    log_path: Path,
+    console: Console,
+    logger: logging.Logger,
+) -> None:
     console.print()
     console.print("全部完成:")
-    console.print(f"  远程文件: {total}")
-    console.print(f"  下载成功: {counts['downloaded']}")
-    console.print(f"  已存在跳过: {counts['skipped']}")
-    console.print(f"  高版本替换: {counts['replaced']}")
-    console.print(f"  失败: {counts['failed']}")
-    console.print(f"  清理低版本: {counts['removed_lower']}")
-    console.print(f"  CDAWeb -> official 切换: {counts['switched_source']}")
+    console.print(f"  远程文件: {summary.total}")
+    console.print(f"  下载成功: {summary.downloaded}")
+    console.print(f"  已存在跳过: {summary.skipped}")
+    console.print(f"  高版本替换: {summary.replaced}")
+    console.print(f"  失败: {summary.failed}")
+    console.print(f"  清理低版本: {summary.removed_lower}")
+    console.print(f"  CDAWeb -> official 切换: {summary.switched_source}")
     console.print(f"  日志: {log_path}")
 
-    if failures:
+    if summary.failures:
         console.print()
         console.print("失败文件:")
-        for item in failures:
+        for item in summary.failures:
             console.print(f"  {item.file_name}: {item.message}")
             logger.error("final failure file=%s user_path=%s error=%s", item.file_name, item.user_path, item.message)
-        return 1
-    return 0
+
+
+def run_downloads(
+    tasks: list[DownloadTask],
+    options: Options,
+    log_path: Path,
+    console: Console,
+    logger: logging.Logger,
+) -> int:
+    summary = execute_downloads(tasks, options, console, logger)
+    print_final_run_summary(summary, log_path, console, logger)
+    return 1 if summary.failed else 0
+
+
+def skipped_plan_count(plan: PlanSummary) -> int:
+    return plan.skipped_existing + plan.skipped_newer_exists + plan.skipped_lower_version_policy
+
+
+def update_plan_totals(totals: dict[str, int], plan: PlanSummary) -> None:
+    totals["remote"] += plan.total_remote_files
+    totals["need_download"] += plan.need_download
+    totals["need_update"] += plan.need_update
+    totals["skipped"] += skipped_plan_count(plan)
+
+
+def print_month_plan(
+    index: int,
+    total: int,
+    target: UserTarget,
+    plan: PlanSummary,
+    sources: Iterable[str],
+    console: Console,
+) -> None:
+    source_text = ", ".join(sorted(set(source_label(source) for source in sources))) or "无"
+    console.print(
+        f"[下载 {index}/{total}] {target_label(target)}  "
+        f"远程 {plan.total_remote_files}，需要下载 {plan.need_download}，"
+        f"跳过 {skipped_plan_count(plan)}，来源 {source_text}"
+    )
+
+
+def print_month_summary(
+    target: UserTarget,
+    plan: PlanSummary,
+    summary: DownloadRunSummary,
+    sources: Iterable[str],
+    console: Console,
+) -> None:
+    source_text = ", ".join(sorted(set(source_label(source) for source in sources))) or "无"
+    console.print(
+        f"[完成 {target.year}-{target.month}] 远程 {plan.total_remote_files}，"
+        f"下载 {summary.downloaded}，跳过 {summary.skipped}，失败 {summary.failed}，来源 {source_text}"
+    )
+
+
+def run_targets_monthly(
+    targets: list[UserTarget],
+    options: Options,
+    should_download: bool,
+    log_path: Path,
+    console: Console,
+    logger: logging.Logger,
+) -> int:
+    total_targets = len(targets)
+    overall = DownloadRunSummary()
+    source_health = SourceHealth(options.source_failover_threshold)
+    plan_totals = {"remote": 0, "need_download": 0, "need_update": 0, "skipped": 0}
+
+    for index, target in enumerate(targets, 1):
+        remote_files, _stats = resolve_targets(
+            [target],
+            options,
+            logger,
+            console=console,
+            progress_start=index,
+            progress_total=total_targets,
+        )
+        if not remote_files:
+            continue
+
+        tasks, plan = build_tasks(remote_files, options)
+        update_plan_totals(plan_totals, plan)
+        sources = [item.source for item in remote_files]
+        print_month_plan(index, total_targets, target, plan, sources, console)
+
+        if not should_download:
+            continue
+
+        options.download_dir.mkdir(parents=True, exist_ok=True)
+        summary = execute_downloads(
+            tasks,
+            options,
+            console,
+            logger,
+            source_health=source_health,
+            label=f"{index}/{total_targets} {target.year}-{target.month}",
+        )
+        overall.add(summary)
+        print_month_summary(target, plan, summary, sources, console)
+
+    if not should_download:
+        console.print()
+        console.print("dry-run 汇总:")
+        console.print(f"  远程文件: {plan_totals['remote']}")
+        console.print(f"  需要下载: {plan_totals['need_download']}")
+        console.print(f"  需要用高版本替换: {plan_totals['need_update']}")
+        console.print(f"  已存在/策略跳过: {plan_totals['skipped']}")
+        console.print(f"  日志: {log_path}")
+        return 0
+
+    print_final_run_summary(overall, log_path, console, logger)
+    return 1 if overall.failed else 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -1658,18 +1811,17 @@ def main() -> int:
         for target in targets:
             logger.info("target %s", target.user_path)
 
-        remote_files, stats = resolve_targets(targets, options, logger)
-        tasks, plan = build_tasks(remote_files, options)
-        primary_sources = (task.source for task in tasks)
-        print_download_summary(stats, plan, options, primary_sources, console)
-
-        if not confirm_download(options, args.dry_run, args.yes, console):
+        if args.dry_run:
+            console.print("dry-run：按月解析和生成任务，不下载文件。")
+            should_download = False
+        elif not confirm_download(options, False, args.yes, console):
             console.print("已取消下载。")
             logger.info("download cancelled")
             return 0
+        else:
+            should_download = True
 
-        options.download_dir.mkdir(parents=True, exist_ok=True)
-        return run_downloads(tasks, options, log_path, console, logger)
+        return run_targets_monthly(targets, options, should_download, log_path, console, logger)
 
     except (ConfigError, ResolveError) as exc:
         console.print(f"ERROR: {exc}", file=sys.stderr)
