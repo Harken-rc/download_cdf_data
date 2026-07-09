@@ -29,7 +29,7 @@ from pathlib import Path
 
 BASE_ROOT_URL = "https://lasp.colorado.edu/mms/sdc/public/data"
 
-SPACECRAFT = "mms2"
+SPACECRAFT = "mms4"
 INSTRUMENT = "fpi"
 DATA_RATE = "brst"
 LEVEL = "l2"
