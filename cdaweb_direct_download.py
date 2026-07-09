@@ -1,522 +1,1350 @@
 #!/usr/bin/env python3
-"""
-直接从 MMS SDC 官网下载 MMS 文件，不走 NASA/CDAWeb 通道。
-
-当前配置下载：
-  https://lasp.colorado.edu/mms/sdc/public/data/mms2/fpi/brst/l2/des-moms/
-
-本地目录按官网目录保存，例如：
-  .../mms2/fpi/brst/l2/des-moms/2019/01/01/file.cdf
-"""
+"""按 config.py 下载公开的 MMS / Cluster 数据文件。"""
 
 from __future__ import annotations
 
-import os
+import argparse
+import html
+import logging
 import random
 import re
-import shutil
+import socket
+import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable
 
-# =========================
-# CONFIG
-# =========================
+try:
+    from config import DOWNLOAD_OPTIONS, dataNameDict
+except Exception as exc:
+    print(f"ERROR: 无法读取 config.py: {exc}", file=sys.stderr)
+    raise
 
-BASE_ROOT_URL = "https://lasp.colorado.edu/mms/sdc/public/data"
 
-SPACECRAFT = "mms4"
-INSTRUMENT = "fpi"
-DATA_RATE = "brst"
-LEVEL = "l2"
-PRODUCT = "des-moms"
-
-# 按需修改年份和月份。MONTHS = range(1, 13) 表示全年 1-12 月。
-YEARS = [2019, 2020]
-MONTHS = range(1, 13)
-
-# 文件最终下载到:
-#   /mnt/g/data/mms/mms2/fpi/brst/l2/des-moms/2019/01/01/...
-OUTPUT_ROOT = Path("/mnt/g/data")
-
-MAX_WORKERS = 5
-RETRIES = 3
-TIMEOUT = 60
-
-DIR_PATTERN = re.compile(r'href="([^"/]+)/"', re.IGNORECASE)
-FILE_PATTERN = re.compile(r'href="([^"/]+\.cdf)"', re.IGNORECASE)
-MMS_FILE_PATTERN = re.compile(
-    r"^(?P<spacecraft>mms[1-4])_"
-    r"(?P<instrument>[^_]+)_"
-    r"(?P<data_rate>[^_]+)_"
-    r"(?P<level>l[0-9A-Za-z]+)_"
-    r"(?P<datatype>[^_]+)_"
-    r"(?P<timestamp>[0-9]{8,14})_"
-    r"v(?P<version>[0-9]+(?:\.[0-9]+)*)"
-    r"(?P<suffix>\..*)?$",
-    re.IGNORECASE,
+MAX_CONCURRENT_LIMIT = 5
+CHUNK_SIZE = 1024 * 1024
+USER_AGENT = "download-data-science-downloader/1.0 (public science data; polite limited concurrency)"
+ALLOWED_FILE_SUFFIXES = (
+    ".cdf",
+    ".cdf.gz",
+    ".cef",
+    ".cef.gz",
 )
 
+HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
+VERSION_RE = re.compile(r"(?P<prefix>[_-])[vV](?P<version>\d+(?:[._]\d+)*)")
+DATE_RE = re.compile(r"(?<!\d)(20\d{2}|19\d{2})([01]\d)([0-3]\d)(?!\d)")
+
+
+class ConfigError(RuntimeError):
+    """配置错误。"""
+
+
+class ResolveError(RuntimeError):
+    """目标路径无法解析到远程文件。"""
+
+
+class AmbiguityError(ResolveError):
+    """目标路径匹配到多个远程候选。"""
+
+
+class SourceUnavailable(ResolveError):
+    """当前数据源不能提供该目标。"""
+
 
 @dataclass(frozen=True)
-class MmsFileInfo:
-    spacecraft: str
-    instrument: str
-    data_rate: str
-    level: str
-    datatype: str
-    timestamp: str
-    version_text: str
-    version: tuple[int, ...]
-    suffix: str
-    year: str
-    month: str
-    day: str
+class Options:
+    download_dir: Path
+    source_priority: tuple[str, ...]
+    max_concurrent: int
+    max_retries: int
+    timeout_seconds: int
+    confirm_before_download: bool
+    resume: bool
+    overwrite_lower_version: bool
+    progress: bool
+    cache_remote_listing: bool
+    source_failover_threshold: int
+    max_concurrent_was_limited: bool = False
+    configured_max_concurrent: int = 0
 
 
 @dataclass(frozen=True)
-class DownloadJob:
+class UserTarget:
+    parts: tuple[str, ...]
+    user_path: str
+    year: str | None
+    month: str | None
+
+
+@dataclass(frozen=True)
+class DirectoryEntry:
+    name: str
     url: str
-    out_path: Path
-    out_path_key: str
+    is_dir: bool
+    size: int | None = None
+
+
+@dataclass(frozen=True)
+class AlternateUrl:
+    source: str
+    url: str
+    size: int | None
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    source: str
+    mission: str
+    spacecraft: str | None
+    user_path: str
+    resolved_remote_dir: str
+    remote_url: str
+    local_rel_path: Path
     file_name: str
-    info: MmsFileInfo
+    year: str | None
+    month: str | None
+    version_text: str | None
+    version: tuple[int, ...] | None
+    size: int | None
+    logical_key: tuple[str, ...]
+    alternate_urls: tuple[AlternateUrl, ...] = ()
 
 
 @dataclass(frozen=True)
 class LocalFile:
     path: Path
-    path_key: str
-    info: MmsFileInfo
+    rel_path: Path
+    file_name: str
+    version_text: str | None
+    version: tuple[int, ...] | None
+    size: int
+    logical_key: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class DownloadTask:
-    job: DownloadJob
-    local_versions: tuple[LocalFile, ...]
+    source: str
+    mission: str
+    spacecraft: str | None
+    user_path: str
+    resolved_remote_dir: str
+    remote_url: str
+    local_path: Path
+    temp_path: Path
+    file_name: str
+    year: str | None
+    month: str | None
+    version_text: str | None
+    version: tuple[int, ...] | None
+    size: int | None
+    alternate_urls: tuple[AlternateUrl, ...]
+    logical_key: tuple[str, ...]
+    action: str
+    skip_reason: str = ""
+    local_versions: tuple[LocalFile, ...] = ()
+    replace_candidates: tuple[LocalFile, ...] = ()
 
 
 @dataclass
-class BuildStats:
-    directory_failed: int = 0
-    cloud_lower_version_skipped: int = 0
-    cloud_unrecognized: int = 0
+class ResolveStats:
+    remote_dirs: int = 0
+    remote_files: int = 0
+    remote_lower_versions_skipped: int = 0
+    source_unavailable: int = 0
+    warnings: list[str] | None = None
+
+    def add_warning(self, message: str) -> None:
+        if self.warnings is None:
+            self.warnings = []
+        self.warnings.append(message)
+
+
+@dataclass
+class PlanSummary:
+    total_remote_files: int
+    skipped_existing: int
+    skipped_newer_exists: int
+    skipped_lower_version_policy: int
+    need_download: int
+    need_update: int
+    unknown_version_warnings: int
+    total_download_bytes: int | None
+    tasks_with_alternate: int
 
 
 @dataclass
 class DownloadResult:
     status: str
     file_name: str
+    user_path: str
+    source: str
+    bytes_written: int = 0
     downloaded: int = 0
     skipped: int = 0
-    skipped_same_version: int = 0
-    skipped_newer_exists: int = 0
     failed: int = 0
     replaced: int = 0
     removed_lower: int = 0
-    error: str = ""
+    switched_source: int = 0
+    duration_seconds: float = 0.0
+    message: str = ""
 
 
-VersionIndex = dict[tuple[str, ...], dict[str, LocalFile]]
+def now_text() -> str:
+    return datetime.now().strftime("%H:%M:%S")
 
 
-def clear_proxy_env() -> None:
-    """清除本地代理环境变量，确保直连 LASP SDC。"""
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        os.environ.pop(key, None)
+def human_bytes(value: int | float | None) -> str:
+    if value is None:
+        return "未知"
+    amount = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if abs(amount) < 1024.0:
+            return f"{amount:.1f} {unit}"
+        amount /= 1024.0
+    return f"{amount:.1f} EB"
 
 
-def data_root_url() -> str:
-    parts = [
-        BASE_ROOT_URL.rstrip("/"),
-        SPACECRAFT,
-        INSTRUMENT,
-        DATA_RATE,
-        LEVEL,
-        PRODUCT,
-    ]
-    return "/".join(parts) + "/"
+def human_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "未知"
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def data_root_dir() -> Path:
-    return OUTPUT_ROOT / "mms" / SPACECRAFT / INSTRUMENT / DATA_RATE / LEVEL / PRODUCT
+def normalize_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
 
 
-def parse_mms_filename(filename: str) -> MmsFileInfo | None:
-    match = MMS_FILE_PATTERN.match(filename)
+def is_year_key(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"\d{4}", value) is not None
+
+
+def is_month_key(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"0[1-9]|1[0-2]", value) is not None
+
+
+def split_target_date(parts: tuple[str, ...]) -> tuple[tuple[str, ...], str | None, str | None]:
+    if len(parts) >= 2 and is_year_key(parts[-2]) and is_month_key(parts[-1]):
+        return parts[:-2], parts[-2], parts[-1]
+    if parts and is_year_key(parts[-1]):
+        return parts[:-1], parts[-1], None
+    return parts, None, None
+
+
+def parse_version(filename: str) -> tuple[str | None, tuple[int, ...] | None]:
+    match = VERSION_RE.search(filename)
     if not match:
-        return None
-
-    timestamp = match.group("timestamp")
-    try:
-        parsed_date = datetime.strptime(timestamp[:8], "%Y%m%d")
-    except ValueError:
-        return None
-
-    return MmsFileInfo(
-        spacecraft=match.group("spacecraft").lower(),
-        instrument=match.group("instrument").lower(),
-        data_rate=match.group("data_rate").lower(),
-        level=match.group("level").lower(),
-        datatype=match.group("datatype").lower(),
-        timestamp=timestamp,
-        version_text=match.group("version"),
-        version=tuple(int(part) for part in match.group("version").split(".")),
-        suffix=(match.group("suffix") or "").lower(),
-        year=f"{parsed_date.year:04d}",
-        month=f"{parsed_date.month:02d}",
-        day=f"{parsed_date.day:02d}",
-    )
+        return None, None
+    text = match.group("version")
+    return text, tuple(int(part) for part in re.split(r"[._]", text))
 
 
-def logical_file_key(info: MmsFileInfo) -> tuple[str, str, str, str, str, str, str]:
-    return (
-        info.spacecraft,
-        info.instrument,
-        info.data_rate,
-        info.level,
-        info.datatype,
-        info.timestamp,
-        info.suffix,
-    )
+def strip_data_suffix(filename: str) -> str:
+    lower = filename.lower()
+    for suffix in ALLOWED_FILE_SUFFIXES:
+        if lower.endswith(suffix):
+            return filename[: -len(suffix)]
+    return Path(filename).stem
+
+
+def logical_base_name(filename: str) -> str:
+    stem = strip_data_suffix(filename)
+    return VERSION_RE.sub("", stem)
 
 
 def compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
-    max_len = max(len(left), len(right))
-    for index in range(max_len):
-        left_part = left[index] if index < len(left) else 0
-        right_part = right[index] if index < len(right) else 0
-        if left_part > right_part:
+    size = max(len(left), len(right))
+    for index in range(size):
+        lval = left[index] if index < len(left) else 0
+        rval = right[index] if index < len(right) else 0
+        if lval > rval:
             return 1
-        if left_part < right_part:
+        if lval < rval:
             return -1
     return 0
 
 
-def path_key(path: Path) -> str:
-    return str(path.absolute())
+def infer_year_month(filename: str, rel_parts: Iterable[str], fallback_year: str | None,
+                     fallback_month: str | None) -> tuple[str | None, str | None]:
+    match = DATE_RE.search(filename)
+    if match:
+        return match.group(1), match.group(2)
+
+    rel = tuple(rel_parts)
+    for index, part in enumerate(rel):
+        if is_year_key(part):
+            month = None
+            if index + 1 < len(rel) and is_month_key(rel[index + 1]):
+                month = rel[index + 1]
+            return part, month
+    return fallback_year, fallback_month
 
 
-def target_path(filename: str, info: MmsFileInfo) -> Path:
-    return data_root_dir() / info.year / info.month / info.day / filename
+def parse_size_text(value: str) -> int | None:
+    match = re.fullmatch(r"(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMGTP]?)", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    number = float(match.group("num"))
+    units = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+    return int(number * units[match.group("unit").upper()])
 
 
-def fetch_index(url: str) -> str:
-    request = urllib.request.Request(url)
-    for attempt in range(1, RETRIES + 1):
-        try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                html = response.read().decode("utf-8", errors="replace")
-            time.sleep(random.uniform(0.3, 0.5))
-            return html
-        except Exception:
-            if attempt == RETRIES:
-                raise
-            time.sleep(2)
-    raise RuntimeError(f"目录读取失败: {url}")
+def parse_size_from_listing_line(line: str, href: str) -> int | None:
+    if href not in line:
+        return None
+    text = html.unescape(re.sub(r"<[^>]+>", " ", line))
+    tokens = text.split()
+    for token in reversed(tokens):
+        parsed = parse_size_text(token)
+        if parsed is not None:
+            return parsed
+    return None
 
 
-def list_dirs(url: str) -> list[str]:
-    html = fetch_index(url)
-    return sorted(
-        urllib.parse.unquote(name)
-        for name in set(DIR_PATTERN.findall(html))
-        if name != ".."
+def validate_options(raw: dict) -> Options:
+    if not isinstance(raw, dict):
+        raise ConfigError("DOWNLOAD_OPTIONS 必须是 dict。")
+
+    required = {
+        "download_dir",
+        "source_priority",
+        "max_concurrent",
+        "max_retries",
+        "timeout_seconds",
+        "confirm_before_download",
+        "resume",
+        "overwrite_lower_version",
+        "progress",
+        "cache_remote_listing",
+        "source_failover_threshold",
+    }
+    missing = sorted(required - set(raw))
+    if missing:
+        raise ConfigError(f"DOWNLOAD_OPTIONS 缺少字段: {', '.join(missing)}")
+
+    source_priority = raw["source_priority"]
+    if not isinstance(source_priority, (list, tuple)) or not source_priority:
+        raise ConfigError("source_priority 必须是非空 list，例如 ['cdaweb', 'official']。")
+    source_priority = tuple(str(item).lower() for item in source_priority)
+    invalid_sources = [item for item in source_priority if item not in {"cdaweb", "official"}]
+    if invalid_sources:
+        raise ConfigError(f"source_priority 包含不支持的数据源: {invalid_sources}")
+
+    max_concurrent = int(raw["max_concurrent"])
+    if max_concurrent < 1:
+        raise ConfigError("max_concurrent 必须 >= 1。")
+    was_limited = max_concurrent > MAX_CONCURRENT_LIMIT
+    configured = max_concurrent
+    if was_limited:
+        max_concurrent = MAX_CONCURRENT_LIMIT
+
+    max_retries = int(raw["max_retries"])
+    timeout_seconds = int(raw["timeout_seconds"])
+    failover_threshold = int(raw["source_failover_threshold"])
+    if max_retries < 1:
+        raise ConfigError("max_retries 必须 >= 1。")
+    if timeout_seconds < 1:
+        raise ConfigError("timeout_seconds 必须 >= 1。")
+    if failover_threshold < 1:
+        raise ConfigError("source_failover_threshold 必须 >= 1。")
+
+    return Options(
+        download_dir=Path(raw["download_dir"]).expanduser(),
+        source_priority=source_priority,
+        max_concurrent=max_concurrent,
+        max_retries=max_retries,
+        timeout_seconds=timeout_seconds,
+        confirm_before_download=bool(raw["confirm_before_download"]),
+        resume=bool(raw["resume"]),
+        overwrite_lower_version=bool(raw["overwrite_lower_version"]),
+        progress=bool(raw["progress"]),
+        cache_remote_listing=bool(raw["cache_remote_listing"]),
+        source_failover_threshold=failover_threshold,
+        max_concurrent_was_limited=was_limited,
+        configured_max_concurrent=configured,
     )
 
 
-def list_files(url: str) -> list[str]:
-    html = fetch_index(url)
-    return sorted(
-        urllib.parse.unquote(name)
-        for name in set(FILE_PATTERN.findall(html))
-    )
+def validate_and_expand_targets(tree: dict) -> list[UserTarget]:
+    if not isinstance(tree, dict):
+        raise ConfigError("dataNameDict 必须是 dict。")
+    if not tree:
+        raise ConfigError("dataNameDict 为空，没有下载目标。")
+
+    targets: list[UserTarget] = []
+
+    def walk(node: dict, parts: list[str]) -> None:
+        if not isinstance(node, dict):
+            raise ConfigError(f"{'/'.join(parts)} 的值必须是 dict，叶子节点请写 {{}}。")
+        if not node:
+            if not parts:
+                raise ConfigError("dataNameDict 不能只有空根节点。")
+            _prefix, year, month = split_target_date(tuple(parts))
+            if month is not None and year is None:
+                raise ConfigError(f"{'/'.join(parts)} 写了月份但没有年份。")
+            targets.append(UserTarget(tuple(parts), "/".join(parts), year, month))
+            return
+
+        for key, child in node.items():
+            if not isinstance(key, str):
+                hint = ""
+                if isinstance(key, int):
+                    hint = f" 请改成字符串，例如 \"{key:04d}\"。"
+                raise ConfigError(f"dataNameDict 中出现非字符串 key: {key!r}.{hint}")
+            if is_month_key(key) and (not parts or not is_year_key(parts[-1])):
+                raise ConfigError(f"月份 {key!r} 必须写在四位字符串年份下面。")
+            if key.isdigit() and len(key) not in (2, 4):
+                raise ConfigError(f"数字 key {key!r} 不合法；年份写四位，月份写两位。")
+            if key.isdigit() and len(key) == 2 and not is_month_key(key):
+                raise ConfigError(f"月份 {key!r} 不合法；月份必须写成 \"01\" 到 \"12\"。")
+            walk(child, parts + [key])
+
+    walk(tree, [])
+    return targets
 
 
-def select_latest_files(filenames: list[str], stats: BuildStats) -> list[tuple[str, MmsFileInfo]]:
-    selected: dict[tuple[str, ...], tuple[str, MmsFileInfo]] = {}
-
-    for filename in filenames:
-        info = parse_mms_filename(filename)
-        if info is None:
-            stats.cloud_unrecognized += 1
-            continue
-
-        key = logical_file_key(info)
-        current = selected.get(key)
-        if current is None:
-            selected[key] = (filename, info)
-            continue
-
-        if compare_versions(info.version, current[1].version) > 0:
-            stats.cloud_lower_version_skipped += 1
-            selected[key] = (filename, info)
-        else:
-            stats.cloud_lower_version_skipped += 1
-
-    return sorted(selected.values(), key=lambda item: item[0])
+def setup_logger() -> tuple[logging.Logger, Path]:
+    log_path = Path.cwd() / f"download_{datetime.now():%Y%m%d_%H%M%S}.log"
+    logger = logging.getLogger("science_downloader")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
+    handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    return logger, log_path
 
 
-def build_jobs() -> tuple[list[DownloadJob], BuildStats]:
-    jobs: list[DownloadJob] = []
-    stats = BuildStats()
-    root_url = data_root_url()
-    month_targets = [(year, month) for year in YEARS for month in MONTHS]
-    total_months = len(month_targets)
+class Console:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
 
-    for month_index, (year, month) in enumerate(month_targets, start=1):
-        year_url = f"{root_url}{year}/"
-        month_text = f"{month:02d}"
-        month_url = f"{year_url}{month_text}/"
-        print(f"清单 {month_index}/{total_months} {year}/{month_text}", flush=True)
+    def print(self, message: str = "", *, file=None) -> None:
+        with self._lock:
+            print(message, file=file or sys.stdout, flush=True)
 
+
+class HttpDirectoryAdapter:
+    source = "base"
+
+    def __init__(self, options: Options, stats: ResolveStats, logger: logging.Logger) -> None:
+        self.options = options
+        self.stats = stats
+        self.logger = logger
+        self._cache: dict[str, tuple[DirectoryEntry, ...]] = {}
+
+    def request(self, url: str) -> urllib.request.Request:
+        return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    def fetch_text(self, url: str) -> str:
         try:
-            day_dirs = list_dirs(month_url)
-        except Exception:
-            stats.directory_failed += 1
-            continue
+            with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
+                return response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ResolveError(f"远程目录不存在: {url}") from exc
+            raise SourceUnavailable(f"{self.source} 目录读取失败 HTTP {exc.code}: {url}") from exc
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            raise SourceUnavailable(f"{self.source} 目录读取超时或网络失败: {url}: {exc}") from exc
 
-        for day in day_dirs:
-            day_url = f"{month_url}{day}/"
-            print(f"清单 {year}/{month_text}/{day}", flush=True)
-            try:
-                filenames = list_files(day_url)
-            except Exception:
-                stats.directory_failed += 1
+    def list_entries(self, url: str) -> tuple[DirectoryEntry, ...]:
+        if self.options.cache_remote_listing and url in self._cache:
+            return self._cache[url]
+
+        text = self.fetch_text(url)
+        self.stats.remote_dirs += 1
+        entries: list[DirectoryEntry] = []
+        lines = text.splitlines()
+        current_url = url if url.endswith("/") else url + "/"
+        for raw_href in HREF_RE.findall(text):
+            href = html.unescape(urllib.parse.unquote(raw_href.strip()))
+            if not href or href.startswith("?") or href.startswith("#"):
                 continue
+            if href in {"../", "./", "/"}:
+                continue
+            absolute = urllib.parse.urljoin(url, raw_href)
+            if not absolute.startswith(current_url) or absolute.rstrip("/") == current_url.rstrip("/"):
+                continue
+            parsed_name = urllib.parse.unquote(urllib.parse.urlparse(absolute).path.rstrip("/").rsplit("/", 1)[-1])
+            if not parsed_name:
+                continue
+            is_dir = raw_href.endswith("/")
+            if not is_dir and not parsed_name.lower().endswith(ALLOWED_FILE_SUFFIXES):
+                continue
+            size = None
+            if not is_dir:
+                for line in lines:
+                    size = parse_size_from_listing_line(line, raw_href)
+                    if size is not None:
+                        break
+            entries.append(DirectoryEntry(parsed_name, absolute if not is_dir else absolute.rstrip("/") + "/", is_dir, size))
 
-            for filename, info in select_latest_files(filenames, stats):
-                out_path = target_path(filename, info)
-                jobs.append(
-                    DownloadJob(
-                        url=day_url + urllib.parse.quote(filename),
-                        out_path=out_path,
-                        out_path_key=path_key(out_path),
-                        file_name=filename,
-                        info=info,
+        # 部分目录页会重复列出链接；按 URL 去重。
+        deduped = {entry.url: entry for entry in entries}
+        result = tuple(sorted(deduped.values(), key=lambda item: (not item.is_dir, item.name.lower())))
+        if self.options.cache_remote_listing:
+            self._cache[url] = result
+        time.sleep(random.uniform(0.05, 0.15))
+        return result
+
+    def list_dirs(self, url: str) -> list[DirectoryEntry]:
+        return [entry for entry in self.list_entries(url) if entry.is_dir]
+
+    def list_files(self, url: str) -> list[DirectoryEntry]:
+        return [entry for entry in self.list_entries(url) if not entry.is_dir]
+
+    def match_dir(self, url: str, key: str, user_path: str) -> DirectoryEntry:
+        dirs = self.list_dirs(url)
+        exact = [entry for entry in dirs if entry.name.lower() == key.lower()]
+        if not exact:
+            key_norm = normalize_key(key)
+            exact = [entry for entry in dirs if normalize_key(entry.name) == key_norm]
+        matches = exact
+        if not matches:
+            key_norm = normalize_key(key)
+            matches = [entry for entry in dirs if key_norm in normalize_key(entry.name)]
+        if not matches:
+            available = ", ".join(entry.name for entry in dirs[:20]) or "无子目录"
+            raise ResolveError(
+                f"目标路径匹配不到远程目录:\n"
+                f"用户配置路径: {user_path}\n"
+                f"当前远程目录: {url}\n"
+                f"待匹配层级: {key}\n"
+                f"可用候选: {available}"
+            )
+        if len(matches) > 1:
+            candidates = "\n".join(f"{index}. {entry.url}" for index, entry in enumerate(matches, 1))
+            raise AmbiguityError(
+                f"目标路径存在歧义:\n"
+                f"用户配置路径: {user_path}\n"
+                f"当前远程目录: {url}\n"
+                f"待匹配层级: {key}\n"
+                f"远程匹配到多个候选路径:\n{candidates}\n"
+                f"请把 dataNameDict 写得更具体，直到每一层只能匹配一个远程目录。"
+            )
+        return matches[0]
+
+
+class GenericHttpSourceAdapter(HttpDirectoryAdapter):
+    root_url = ""
+
+    def target_path_parts(self, target: UserTarget) -> tuple[str, ...]:
+        return target.parts[1:]
+
+    def mission_root(self, mission: str) -> str:
+        raise NotImplementedError
+
+    def local_rel_parts(self, mission: str, rel_parts: tuple[str, ...]) -> tuple[str, ...]:
+        return (mission, *rel_parts)
+
+    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
+        mission = target.parts[0].lower()
+        prefix_parts, year, month = split_target_date(self.target_path_parts(target))
+        current_url = self.mission_root(mission)
+        rel_parts: list[str] = []
+
+        for key in prefix_parts:
+            matched = self.match_dir(current_url, key, target.user_path)
+            rel_parts.append(matched.name)
+            current_url = matched.url
+
+        if year is None:
+            files = self.collect_files_recursive(current_url, mission, tuple(rel_parts), target, None, None)
+            if not files:
+                raise ResolveError(f"{self.source} 没有找到可下载文件: {target.user_path}")
+            return files
+
+        year_entry = self.match_dir(current_url, year, target.user_path)
+        rel_parts.append(year_entry.name)
+        year_url = year_entry.url
+
+        if month is not None:
+            dirs = self.list_dirs(year_url)
+            month_dirs = [entry for entry in dirs if entry.name == month]
+            if month_dirs:
+                rel_month = [*rel_parts, month_dirs[0].name]
+                files = self.collect_files_recursive(year_url + month_dirs[0].name + "/", mission, tuple(rel_month), target, year, month)
+                if not files:
+                    raise ResolveError(f"{self.source} 月目录没有找到可下载文件: {target.user_path}")
+                return files
+
+            direct_files = self.list_files(year_url)
+            if direct_files:
+                message = f"远程目录没有月份层级，已按年份 {year} 下载: {target.user_path}"
+                self.stats.add_warning(message)
+                self.logger.warning(message)
+                return self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
+
+            available = ", ".join(entry.name for entry in dirs[:20]) or "无子目录"
+            raise ResolveError(
+                f"远程月份目录不存在:\n用户配置路径: {target.user_path}\n"
+                f"年份目录: {year_url}\n待匹配月份: {month}\n可用候选: {available}"
+            )
+
+        # 用户只写到年份：远程有月份目录就下载全年月份，否则下载年目录下文件。
+        dirs = self.list_dirs(year_url)
+        month_dirs = [entry for entry in dirs if is_month_key(entry.name)]
+        if month_dirs:
+            files: list[RemoteFile] = []
+            for entry in month_dirs:
+                files.extend(self.collect_files_recursive(entry.url, mission, tuple([*rel_parts, entry.name]), target, year, entry.name))
+            if not files:
+                raise ResolveError(f"{self.source} 年目录下的月份目录没有可下载文件: {target.user_path}")
+            return files
+
+        files = self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
+        if not files:
+            raise ResolveError(f"{self.source} 年目录没有找到可下载文件: {target.user_path}")
+        return files
+
+    def collect_files_recursive(
+        self,
+        url: str,
+        mission: str,
+        rel_parts: tuple[str, ...],
+        target: UserTarget,
+        fallback_year: str | None,
+        fallback_month: str | None,
+    ) -> list[RemoteFile]:
+        entries = self.list_entries(url)
+        files: list[RemoteFile] = []
+
+        for entry in entries:
+            if entry.is_dir:
+                files.extend(
+                    self.collect_files_recursive(
+                        entry.url,
+                        mission,
+                        (*rel_parts, entry.name),
+                        target,
+                        fallback_year,
+                        fallback_month,
                     )
                 )
+                continue
 
-    return jobs, stats
+            year, month = infer_year_month(entry.name, rel_parts, fallback_year, fallback_month)
+            version_text, version = parse_version(entry.name)
+            local_parts = self.local_rel_parts(mission, rel_parts)
+            local_rel_path = Path(*local_parts) / entry.name
+            logical_key = (*local_parts, logical_base_name(entry.name))
+            spacecraft = next((part for part in target.parts if re.fullmatch(r"(?:mms|c)\d+", part.lower())), None)
+            files.append(
+                RemoteFile(
+                    source=self.source,
+                    mission=mission,
+                    spacecraft=spacecraft,
+                    user_path=target.user_path,
+                    resolved_remote_dir=url,
+                    remote_url=entry.url,
+                    local_rel_path=local_rel_path,
+                    file_name=entry.name,
+                    year=year,
+                    month=month,
+                    version_text=version_text,
+                    version=version,
+                    size=entry.size,
+                    logical_key=logical_key,
+                )
+            )
+
+        return files
 
 
-def add_to_index(index: VersionIndex, path: Path, info: MmsFileInfo) -> None:
-    record = LocalFile(path=path, path_key=path_key(path), info=info)
-    index.setdefault(logical_file_key(info), {})[record.path_key] = record
+class CdawebSourceAdapter(GenericHttpSourceAdapter):
+    source = "cdaweb"
+    root_url = "https://cdaweb.gsfc.nasa.gov/pub/data"
+
+    def mission_root(self, mission: str) -> str:
+        return f"{self.root_url.rstrip('/')}/{mission}/"
 
 
-def collect_index_dirs(jobs: list[DownloadJob]) -> list[Path]:
-    dirs: dict[str, Path] = {}
-    for job in jobs:
-        dirs[job.out_path_key.rsplit("/", 1)[0]] = job.out_path.parent
-    return list(dirs.values())
+class MmsOfficialSourceAdapter(GenericHttpSourceAdapter):
+    source = "official"
+    root_url = "https://lasp.colorado.edu/mms/sdc/public/data"
+
+    def mission_root(self, mission: str) -> str:
+        if mission != "mms":
+            raise SourceUnavailable("MMS official 适配器只支持 mms。")
+        return f"{self.root_url.rstrip('/')}/"
 
 
-def build_local_index(jobs: list[DownloadJob]) -> VersionIndex:
-    index: VersionIndex = {}
-    for directory in sorted(collect_index_dirs(jobs), key=path_key):
+def adapter_for(source: str, mission: str, options: Options, stats: ResolveStats,
+                logger: logging.Logger):
+    if source == "cdaweb":
+        return CdawebSourceAdapter(options, stats, logger)
+    if source == "official" and mission == "mms":
+        return MmsOfficialSourceAdapter(options, stats, logger)
+    raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
+
+
+def select_latest_remote(files: list[RemoteFile], stats: ResolveStats) -> list[RemoteFile]:
+    selected: dict[tuple[str, ...], RemoteFile] = {}
+    passthrough: list[RemoteFile] = []
+    for item in files:
+        if item.version is None:
+            passthrough.append(item)
+            continue
+        current = selected.get(item.logical_key)
+        if current is None:
+            selected[item.logical_key] = item
+            continue
+        if current.version is None or compare_versions(item.version, current.version) > 0:
+            stats.remote_lower_versions_skipped += 1
+            selected[item.logical_key] = item
+        else:
+            stats.remote_lower_versions_skipped += 1
+    return sorted([*passthrough, *selected.values()], key=lambda item: str(item.local_rel_path))
+
+
+def resolve_targets(targets: list[UserTarget], options: Options, logger: logging.Logger) -> tuple[list[RemoteFile], ResolveStats]:
+    stats = ResolveStats()
+    resolved: list[RemoteFile] = []
+
+    for target in targets:
+        mission = target.parts[0].lower()
+        primary_files: list[RemoteFile] | None = None
+        primary_source: str | None = None
+        errors: list[str] = []
+
+        # 先按 source_priority 找主数据源。默认顺序是 CDAWeb -> official。
+        for source in options.source_priority:
+            try:
+                adapter = adapter_for(source, mission, options, stats, logger)
+                files = select_latest_remote(adapter.resolve_target(target), stats)
+            except AmbiguityError:
+                raise
+            except SourceUnavailable as exc:
+                stats.source_unavailable += 1
+                errors.append(f"{source}: {exc}")
+                logger.warning("source unavailable for %s: %s", target.user_path, exc)
+                continue
+            except ResolveError as exc:
+                errors.append(f"{source}: {exc}")
+                logger.warning("resolve failed for %s: %s", target.user_path, exc)
+                continue
+
+            if files:
+                primary_files = files
+                primary_source = source
+                break
+
+        if primary_files is None or primary_source is None:
+            details = "\n".join(errors)
+            raise ResolveError(f"所有数据源都无法解析目标路径: {target.user_path}\n{details}")
+
+        # 主数据源解析成功后，再解析后续数据源作为下载阶段备用 URL。
+        priority_after_primary = options.source_priority[options.source_priority.index(primary_source) + 1 :]
+        alternate_by_key: dict[tuple[str, ...], list[AlternateUrl]] = {}
+        for source in priority_after_primary:
+            try:
+                adapter = adapter_for(source, mission, options, stats, logger)
+                alternate_files = select_latest_remote(adapter.resolve_target(target), stats)
+            except (ResolveError, SourceUnavailable) as exc:
+                stats.source_unavailable += 1
+                logger.warning("alternate source unavailable for %s via %s: %s", target.user_path, source, exc)
+                continue
+            for item in alternate_files:
+                alternate_by_key.setdefault(item.logical_key, []).append(
+                    AlternateUrl(item.source, item.remote_url, item.size)
+                )
+
+        for item in primary_files:
+            resolved.append(replace(item, alternate_urls=tuple(alternate_by_key.get(item.logical_key, ()))))
+
+    stats.remote_files = len(resolved)
+    return resolved, stats
+
+
+def local_file_from_path(download_dir: Path, path: Path) -> LocalFile | None:
+    if path.name.endswith((".part", ".tmp")):
+        return None
+    lower = path.name.lower()
+    if not lower.endswith(ALLOWED_FILE_SUFFIXES):
+        return None
+    try:
+        rel_path = path.relative_to(download_dir)
+    except ValueError:
+        rel_path = path
+    version_text, version = parse_version(path.name)
+    logical_key = (*rel_path.parent.parts, logical_base_name(path.name))
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    return LocalFile(path, rel_path, path.name, version_text, version, size, logical_key)
+
+
+def build_local_index(remote_files: list[RemoteFile], download_dir: Path) -> dict[tuple[str, ...], list[LocalFile]]:
+    index: dict[tuple[str, ...], list[LocalFile]] = {}
+    dirs = {download_dir / item.local_rel_path.parent for item in remote_files}
+    for directory in dirs:
         if not directory.is_dir():
             continue
-
         for path in directory.iterdir():
             if not path.is_file():
                 continue
-
-            info = parse_mms_filename(path.name)
-            if info is None:
+            local_file = local_file_from_path(download_dir, path)
+            if local_file is None:
                 continue
-            add_to_index(index, path, info)
-
+            index.setdefault(local_file.logical_key, []).append(local_file)
     return index
 
 
-def build_tasks(jobs: list[DownloadJob], index: VersionIndex) -> list[DownloadTask]:
-    tasks = []
-    for job in jobs:
-        local_versions = tuple(index.get(logical_file_key(job.info), {}).values())
-        tasks.append(DownloadTask(job=job, local_versions=local_versions))
-    return tasks
-
-
-def remove_files(files: list[LocalFile]) -> int:
-    removed = 0
-    seen: set[str] = set()
-    for local_file in files:
-        if local_file.path_key in seen:
-            continue
-        seen.add(local_file.path_key)
-
-        try:
-            local_file.path.unlink()
-            removed += 1
-        except FileNotFoundError:
-            pass
-    return removed
-
-
-def download_to_path(job: DownloadJob) -> None:
-    job.out_path.parent.mkdir(parents=True, exist_ok=True)
-    part_path = job.out_path.with_suffix(job.out_path.suffix + ".part")
-
-    for attempt in range(1, RETRIES + 1):
-        try:
-            with urllib.request.urlopen(job.url, timeout=TIMEOUT) as response:
-                with part_path.open("wb") as handle:
-                    shutil.copyfileobj(response, handle)
-            part_path.replace(job.out_path)
-            return
-        except Exception:
-            if part_path.exists():
-                part_path.unlink()
-            if attempt == RETRIES:
-                raise
-            time.sleep(2)
-
-
-def download_one(task: DownloadTask) -> DownloadResult:
-    job = task.job
-    local_versions = list(task.local_versions)
-
+def size_matches(local: LocalFile | Path, expected: int | None) -> bool:
+    if expected is None:
+        return True
     try:
-        newer = [
-            record
-            for record in local_versions
-            if compare_versions(record.info.version, job.info.version) > 0
-        ]
-        same_version = [
-            record
-            for record in local_versions
-            if compare_versions(record.info.version, job.info.version) == 0
-        ]
-        older = [
-            record
-            for record in local_versions
-            if compare_versions(record.info.version, job.info.version) < 0
-        ]
+        size = local.size if isinstance(local, LocalFile) else local.stat().st_size
+    except OSError:
+        return False
+    return size == expected
 
-        if newer:
-            newest = sorted(newer, key=lambda record: record.info.version, reverse=True)[0]
-            removed = remove_files(
-                [
-                    record
-                    for record in local_versions
-                    if compare_versions(record.info.version, newest.info.version) < 0
-                ]
-            )
-            return DownloadResult(
-                status="skipped",
-                file_name=job.file_name,
-                skipped=1,
-                skipped_newer_exists=1,
-                removed_lower=removed,
-            )
 
-        if same_version:
-            removed = remove_files(older)
-            return DownloadResult(
-                status="skipped",
-                file_name=job.file_name,
-                skipped=1,
-                skipped_same_version=1,
-                removed_lower=removed,
-            )
+def build_tasks(remote_files: list[RemoteFile], options: Options) -> tuple[list[DownloadTask], PlanSummary]:
+    local_index = build_local_index(remote_files, options.download_dir)
+    tasks: list[DownloadTask] = []
+    skipped_existing = skipped_newer = skipped_policy = need_download = need_update = unknown_warnings = 0
+    total_bytes = 0
+    missing_size = False
+    tasks_with_alternate = 0
 
-        download_to_path(job)
-        removed = remove_files(older)
-        return DownloadResult(
-            status="downloaded",
-            file_name=job.file_name,
-            downloaded=1,
-            replaced=1 if removed else 0,
-            removed_lower=removed,
+    for remote in remote_files:
+        local_path = options.download_dir / remote.local_rel_path
+        temp_path = local_path.with_name(local_path.name + ".part")
+        local_versions = tuple(local_index.get(remote.logical_key, ()))
+        action = "download"
+        reason = ""
+        replace_candidates: tuple[LocalFile, ...] = ()
+
+        if remote.version is None:
+            exact = local_file_from_path(options.download_dir, local_path) if local_path.exists() else None
+            if exact is not None and size_matches(exact, remote.size):
+                action = "skip"
+                reason = "已存在同名完整文件"
+                skipped_existing += 1
+            else:
+                if local_versions:
+                    unknown_warnings += 1
+                need_download += 1
+        else:
+            newer = [
+                item for item in local_versions
+                if item.version is not None and compare_versions(item.version, remote.version) > 0 and size_matches(item, None)
+            ]
+            same = [
+                item for item in local_versions
+                if item.version is not None and compare_versions(item.version, remote.version) == 0 and size_matches(item, remote.size)
+            ]
+            older = [
+                item for item in local_versions
+                if item.version is not None and compare_versions(item.version, remote.version) < 0
+            ]
+
+            if newer:
+                action = "skip"
+                reason = "本地已有更高版本"
+                skipped_newer += 1
+                replace_candidates = tuple(older) if options.overwrite_lower_version else ()
+            elif same:
+                action = "skip"
+                reason = "本地已有同版本完整文件"
+                skipped_existing += 1
+                replace_candidates = tuple(older) if options.overwrite_lower_version else ()
+            elif older and not options.overwrite_lower_version:
+                action = "skip"
+                reason = "本地只有低版本，但 overwrite_lower_version=False"
+                skipped_policy += 1
+            else:
+                replace_candidates = tuple(older)
+                need_download += 1
+                if older:
+                    need_update += 1
+
+        if action == "download":
+            if remote.alternate_urls:
+                tasks_with_alternate += 1
+            if remote.size is None:
+                missing_size = True
+            else:
+                total_bytes += remote.size
+
+        tasks.append(
+            DownloadTask(
+                source=remote.source,
+                mission=remote.mission,
+                spacecraft=remote.spacecraft,
+                user_path=remote.user_path,
+                resolved_remote_dir=remote.resolved_remote_dir,
+                remote_url=remote.remote_url,
+                local_path=local_path,
+                temp_path=temp_path,
+                file_name=remote.file_name,
+                year=remote.year,
+                month=remote.month,
+                version_text=remote.version_text,
+                version=remote.version,
+                size=remote.size,
+                alternate_urls=remote.alternate_urls,
+                logical_key=remote.logical_key,
+                action=action,
+                skip_reason=reason,
+                local_versions=local_versions,
+                replace_candidates=replace_candidates,
+            )
         )
-    except Exception as exc:
-        return DownloadResult(
-            status="failed",
-            file_name=job.file_name,
-            failed=1,
-            error=str(exc),
-        )
 
-
-def status_text(status: str) -> str:
-    if status == "downloaded":
-        return "下载完成"
-    if status == "skipped":
-        return "跳过"
-    return "失败"
-
-
-def main() -> None:
-    clear_proxy_env()
-
-    jobs, build_stats = build_jobs()
-    if not jobs:
-        print(
-            "全部完成："
-            "已完成 0，"
-            "未完成 0，"
-            "下载完成 0，"
-            "跳过 0，"
-            "失败 0，"
-            f"目录失败 {build_stats.directory_failed}，"
-            f"云端低版本跳过 {build_stats.cloud_lower_version_skipped}，"
-            f"云端无法识别 {build_stats.cloud_unrecognized}"
-        )
-        return
-
-    local_index = build_local_index(jobs)
-    tasks = build_tasks(jobs, local_index)
-    total = len(tasks)
-    counts = {
-        "downloaded": 0,
-        "skipped": 0,
-        "skipped_same_version": 0,
-        "skipped_newer_exists": 0,
-        "failed": 0,
-        "replaced": 0,
-        "removed_lower": 0,
-    }
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [pool.submit(download_one, task) for task in tasks]
-        for index, future in enumerate(as_completed(futures), 1):
-            result = future.result()
-            counts["downloaded"] += result.downloaded
-            counts["skipped"] += result.skipped
-            counts["skipped_same_version"] += result.skipped_same_version
-            counts["skipped_newer_exists"] += result.skipped_newer_exists
-            counts["failed"] += result.failed
-            counts["replaced"] += result.replaced
-            counts["removed_lower"] += result.removed_lower
-
-            suffix = f" {result.error}" if result.error else ""
-            print(
-                f"{index}/{total} {total - index} "
-                f"{status_text(result.status)} {result.file_name}{suffix}",
-                flush=True,
-            )
-
-    print(
-        "全部完成："
-        f"已完成 {total - counts['failed']}，"
-        f"未完成 {counts['failed']}，"
-        f"下载完成 {counts['downloaded']}，"
-        f"跳过 {counts['skipped']}，"
-        f"失败 {counts['failed']}，"
-        f"替换低版本 {counts['replaced']}，"
-        f"清理低版本 {counts['removed_lower']}，"
-        f"跳过同版本 {counts['skipped_same_version']}，"
-        f"跳过已有高版本 {counts['skipped_newer_exists']}，"
-        f"目录失败 {build_stats.directory_failed}，"
-        f"云端低版本跳过 {build_stats.cloud_lower_version_skipped}，"
-        f"云端无法识别 {build_stats.cloud_unrecognized}"
+    return tasks, PlanSummary(
+        total_remote_files=len(remote_files),
+        skipped_existing=skipped_existing,
+        skipped_newer_exists=skipped_newer,
+        skipped_lower_version_policy=skipped_policy,
+        need_download=need_download,
+        need_update=need_update,
+        unknown_version_warnings=unknown_warnings,
+        total_download_bytes=None if missing_size else total_bytes,
+        tasks_with_alternate=tasks_with_alternate,
     )
 
 
+def remove_lower_versions(files: tuple[LocalFile, ...], logger: logging.Logger) -> int:
+    removed = 0
+    seen: set[Path] = set()
+    for item in files:
+        if item.path in seen:
+            continue
+        seen.add(item.path)
+        try:
+            item.path.unlink()
+            removed += 1
+            logger.info("removed lower version: %s", item.path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("failed to remove lower version %s: %s", item.path, exc)
+    return removed
+
+
+class SourceHealth:
+    def __init__(self, threshold: int) -> None:
+        self.threshold = threshold
+        self._lock = threading.Lock()
+        self._failures: dict[str, int] = {}
+
+    def should_failover(self, source: str) -> bool:
+        with self._lock:
+            return self._failures.get(source, 0) >= self.threshold
+
+    def record_failure(self, source: str) -> None:
+        with self._lock:
+            self._failures[source] = self._failures.get(source, 0) + 1
+
+    def record_success(self, source: str) -> None:
+        with self._lock:
+            self._failures[source] = 0
+
+
+class ProgressState:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[int, str] = {}
+
+    def start(self, name: str) -> None:
+        with self._lock:
+            self._active[threading.get_ident()] = name
+
+    def finish(self) -> None:
+        with self._lock:
+            self._active.pop(threading.get_ident(), None)
+
+    def active_text(self, limit: int = 3) -> str:
+        with self._lock:
+            names = list(self._active.values())[:limit]
+        return ", ".join(names) if names else "-"
+
+
+def retry_wait(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            return min(300.0, float(retry_after))
+        except ValueError:
+            pass
+    return min(120.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+
+
+def is_retriable_http(code: int) -> bool:
+    return code in {429, 500, 502, 503, 504}
+
+
+def download_from_url(
+    task: DownloadTask,
+    url: str,
+    expected_size: int | None,
+    source: str,
+    options: Options,
+    console: Console,
+    logger: logging.Logger,
+) -> int:
+    task.local_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if task.local_path.exists() and size_matches(task.local_path, expected_size):
+        return 0
+
+    # 所有下载先写 .part；只有大小校验通过后才替换为最终文件。
+    part_path = task.temp_path
+    for attempt in range(1, options.max_retries + 1):
+        resume_from = part_path.stat().st_size if options.resume and part_path.exists() else 0
+        if expected_size is not None and resume_from > expected_size:
+            resume_from = 0
+
+        headers = {"User-Agent": USER_AGENT}
+        if resume_from:
+            headers["Range"] = f"bytes={resume_from}-"
+        request = urllib.request.Request(url, headers=headers)
+        mode = "ab" if resume_from else "wb"
+        try:
+            with urllib.request.urlopen(request, timeout=options.timeout_seconds) as response:
+                status = response.getcode()
+                if resume_from and status == 200:
+                    mode = "wb"
+                    resume_from = 0
+                    console.print(f"[{now_text()}] 服务器不支持断点续传，重新下载  {task.file_name}")
+                elif status not in (200, 206):
+                    raise RuntimeError(f"HTTP {status}")
+
+                content_type = response.headers.get("Content-Type", "").lower()
+                if "text/html" in content_type:
+                    preview = response.read(500).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"服务器返回 HTML，不是数据文件: {preview[:120]}")
+
+                with part_path.open(mode) as handle:
+                    for chunk in iter(lambda: response.read(CHUNK_SIZE), b""):
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+
+            if expected_size is not None and part_path.stat().st_size != expected_size:
+                raise RuntimeError(
+                    f"大小校验失败: 本地 {part_path.stat().st_size} bytes, 远程 {expected_size} bytes"
+                )
+
+            part_path.replace(task.local_path)
+            return task.local_path.stat().st_size
+
+        except urllib.error.HTTPError as exc:
+            message = f"HTTP {exc.code}"
+            retriable = is_retriable_http(exc.code)
+            wait = retry_wait(attempt, exc.headers.get("Retry-After") if exc.headers else None)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+            message = str(exc)
+            retriable = True
+            wait = retry_wait(attempt)
+        except Exception as exc:
+            message = str(exc)
+            retriable = True
+            wait = retry_wait(attempt)
+
+        logger.warning("download failed source=%s attempt=%s file=%s error=%s", source, attempt, task.file_name, message)
+        if attempt >= options.max_retries or not retriable:
+            raise RuntimeError(message)
+        console.print(f"[{now_text()}] 重试 {attempt + 1}/{options.max_retries}  {task.file_name}  {message}，等待 {wait:.0f}s")
+        time.sleep(wait)
+
+    raise RuntimeError("超过最大重试次数")
+
+
+def execute_task(
+    task: DownloadTask,
+    options: Options,
+    source_health: SourceHealth,
+    progress: ProgressState,
+    console: Console,
+    logger: logging.Logger,
+) -> DownloadResult:
+    start = time.time()
+    progress.start(task.file_name)
+    try:
+        if task.action == "skip":
+            removed = remove_lower_versions(task.replace_candidates, logger) if options.overwrite_lower_version else 0
+            size = task.local_path.stat().st_size if task.local_path.exists() else 0
+            return DownloadResult(
+                status="skipped",
+                file_name=task.file_name,
+                user_path=task.user_path,
+                source=task.source,
+                bytes_written=size,
+                skipped=1,
+                removed_lower=removed,
+                duration_seconds=time.time() - start,
+                message=task.skip_reason,
+            )
+
+        # 单文件先试主 URL；主 URL 重试耗尽后再试 official 备用 URL。
+        sources: list[AlternateUrl] = [AlternateUrl(task.source, task.remote_url, task.size)]
+        sources.extend(task.alternate_urls)
+        if task.source == "cdaweb" and task.alternate_urls and source_health.should_failover("cdaweb"):
+            sources = [*task.alternate_urls, AlternateUrl(task.source, task.remote_url, task.size)]
+            console.print(f"[{now_text()}] 源切换  CDAWeb -> official  原因: CDAWeb 连续失败达到阈值")
+
+        last_error = ""
+        switched = 0
+        for index, candidate in enumerate(sources):
+            if index > 0:
+                switched = 1
+                console.print(f"[{now_text()}] 源切换  {sources[index - 1].source} -> {candidate.source}  原因: 前一数据源下载失败")
+                logger.warning("source switch file=%s from=%s to=%s", task.file_name, sources[index - 1].source, candidate.source)
+            try:
+                written = download_from_url(
+                    task,
+                    candidate.url,
+                    candidate.size if candidate.size is not None else task.size,
+                    candidate.source,
+                    options,
+                    console,
+                    logger,
+                )
+                source_health.record_success(candidate.source)
+                removed = remove_lower_versions(task.replace_candidates, logger) if options.overwrite_lower_version else 0
+                return DownloadResult(
+                    status="downloaded",
+                    file_name=task.file_name,
+                    user_path=task.user_path,
+                    source=candidate.source,
+                    bytes_written=written,
+                    downloaded=1,
+                    replaced=1 if removed else 0,
+                    removed_lower=removed,
+                    switched_source=switched,
+                    duration_seconds=time.time() - start,
+                    message="下载完成",
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                source_health.record_failure(candidate.source)
+                logger.error("source failed file=%s source=%s error=%s", task.file_name, candidate.source, exc)
+                continue
+
+        return DownloadResult(
+            status="failed",
+            file_name=task.file_name,
+            user_path=task.user_path,
+            source=task.source,
+            failed=1,
+            switched_source=switched,
+            duration_seconds=time.time() - start,
+            message=last_error,
+        )
+    finally:
+        progress.finish()
+
+
+def print_config_summary(options: Options, console: Console) -> None:
+    console.print("配置检查:")
+    console.print(f"  download_dir = {options.download_dir}")
+    console.print(f"  source_priority = {' -> '.join(options.source_priority)}")
+    if options.max_concurrent_was_limited:
+        console.print(
+            f"  max_concurrent = {options.configured_max_concurrent}，"
+            f"已按最高限制改为 {options.max_concurrent}"
+        )
+    else:
+        console.print(f"  max_concurrent = {options.max_concurrent}")
+    console.print(f"  resume = {options.resume}, overwrite_lower_version = {options.overwrite_lower_version}")
+    console.print()
+
+
+def print_target_summary(targets: list[UserTarget], console: Console) -> None:
+    console.print("解析到以下下载目标:")
+    for index, target in enumerate(targets, 1):
+        console.print(f"  {index}. {target.user_path}")
+    console.print()
+
+
+def print_download_summary(
+    stats: ResolveStats,
+    plan: PlanSummary,
+    options: Options,
+    primary_sources: Iterable[str],
+    console: Console,
+) -> None:
+    console.print("远程解析:")
+    console.print(f"  数据源: {', '.join(sorted(set(primary_sources))) or '无'}")
+    console.print(f"  远程目录: {stats.remote_dirs}")
+    console.print(f"  远程文件: {plan.total_remote_files}")
+    console.print(f"  本地已存在完整文件: {plan.skipped_existing}")
+    console.print(f"  本地已有高版本跳过: {plan.skipped_newer_exists}")
+    console.print(f"  overwrite_lower_version=False 跳过: {plan.skipped_lower_version_policy}")
+    console.print(f"  需要下载: {plan.need_download}")
+    console.print(f"  需要用高版本替换: {plan.need_update}")
+    console.print(f"  有 official 备用 URL 的任务: {plan.tasks_with_alternate}")
+    console.print(f"  预计下载大小: {human_bytes(plan.total_download_bytes)}")
+    console.print(f"  下载目录: {options.download_dir}")
+    if stats.warnings:
+        console.print("  warning:")
+        for warning in stats.warnings:
+            console.print(f"    {warning}")
+    if plan.unknown_version_warnings:
+        console.print(f"  warning: {plan.unknown_version_warnings} 个本地/远程文件无法解析版本号，低版本不会被自动删除。")
+    console.print()
+
+
+def confirm_download(options: Options, dry_run: bool, yes: bool, console: Console) -> bool:
+    if dry_run:
+        console.print("dry-run：只解析和生成任务，不下载文件。")
+        return False
+    if yes or not options.confirm_before_download:
+        return True
+    answer = input("是否确认开始下载？[y/N] ").strip().lower()
+    return answer in {"y", "yes"}
+
+
+def run_downloads(
+    tasks: list[DownloadTask],
+    options: Options,
+    log_path: Path,
+    console: Console,
+    logger: logging.Logger,
+) -> int:
+    total = len(tasks)
+    if total == 0:
+        console.print("没有需要处理的下载任务。")
+        return 0
+
+    console.print(f"开始下载: {options.max_concurrent} 并发，每文件最多重试 {options.max_retries} 次")
+    counts = {
+        "downloaded": 0,
+        "skipped": 0,
+        "failed": 0,
+        "replaced": 0,
+        "removed_lower": 0,
+        "switched_source": 0,
+    }
+    failures: list[DownloadResult] = []
+    source_health = SourceHealth(options.source_failover_threshold)
+    progress = ProgressState()
+    start_time = time.time()
+    completed = 0
+    downloaded_bytes = 0
+
+    with ThreadPoolExecutor(max_workers=options.max_concurrent) as pool:
+        futures = {
+            pool.submit(execute_task, task, options, source_health, progress, console, logger): task
+            for task in tasks
+        }
+        for future in as_completed(futures):
+            result = future.result()
+            completed += 1
+            counts["downloaded"] += result.downloaded
+            counts["skipped"] += result.skipped
+            counts["failed"] += result.failed
+            counts["replaced"] += result.replaced
+            counts["removed_lower"] += result.removed_lower
+            counts["switched_source"] += result.switched_source
+            if result.downloaded:
+                downloaded_bytes += result.bytes_written
+            if result.failed:
+                failures.append(result)
+
+            elapsed = max(time.time() - start_time, 0.001)
+            avg_speed = downloaded_bytes / elapsed
+            eta = None
+            if completed > 0:
+                eta = elapsed / completed * (total - completed)
+            current_speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 and result.downloaded else 0.0
+
+            if result.status == "downloaded":
+                console.print(
+                    f"[{now_text()}] 下载完成  {result.file_name}  "
+                    f"{human_bytes(result.bytes_written)}  {human_bytes(current_speed)}/s"
+                )
+            elif result.status == "skipped":
+                console.print(f"[{now_text()}] 已存在跳过  {result.file_name}  {result.message}")
+            else:
+                console.print(f"[{now_text()}] 下载失败  {result.file_name}  {result.message}")
+
+            if options.progress:
+                console.print(
+                    f"[运行] {completed}/{total} 完成 | 下载 {counts['downloaded']} "
+                    f"跳过 {counts['skipped']} 失败 {counts['failed']} | "
+                    f"已下载 {human_bytes(downloaded_bytes)} | 当前 {human_bytes(current_speed)}/s "
+                    f"平均 {human_bytes(avg_speed)}/s ETA {human_eta(eta)} | 活跃: {progress.active_text()}"
+                )
+
+    console.print()
+    console.print("全部完成:")
+    console.print(f"  远程文件: {total}")
+    console.print(f"  下载成功: {counts['downloaded']}")
+    console.print(f"  已存在跳过: {counts['skipped']}")
+    console.print(f"  高版本替换: {counts['replaced']}")
+    console.print(f"  失败: {counts['failed']}")
+    console.print(f"  清理低版本: {counts['removed_lower']}")
+    console.print(f"  CDAWeb -> official 切换: {counts['switched_source']}")
+    console.print(f"  日志: {log_path}")
+
+    if failures:
+        console.print()
+        console.print("失败文件:")
+        for item in failures:
+            console.print(f"  {item.file_name}: {item.message}")
+            logger.error("final failure file=%s user_path=%s error=%s", item.file_name, item.user_path, item.message)
+        return 1
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="按 config.py 下载 MMS / Cluster 科学数据。")
+    parser.add_argument("--dry-run", action="store_true", help="只解析配置和远程文件，不下载。")
+    parser.add_argument("--yes", action="store_true", help="跳过交互确认，直接开始下载。")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    console = Console()
+    logger, log_path = setup_logger()
+
+    try:
+        options = validate_options(DOWNLOAD_OPTIONS)
+        targets = validate_and_expand_targets(dataNameDict)
+        print_config_summary(options, console)
+        print_target_summary(targets, console)
+
+        logger.info("config parsed download_dir=%s sources=%s", options.download_dir, options.source_priority)
+        for target in targets:
+            logger.info("target %s", target.user_path)
+
+        remote_files, stats = resolve_targets(targets, options, logger)
+        tasks, plan = build_tasks(remote_files, options)
+        primary_sources = (task.source for task in tasks)
+        print_download_summary(stats, plan, options, primary_sources, console)
+
+        if not confirm_download(options, args.dry_run, args.yes, console):
+            console.print("已取消下载。")
+            logger.info("download cancelled")
+            return 0
+
+        options.download_dir.mkdir(parents=True, exist_ok=True)
+        return run_downloads(tasks, options, log_path, console, logger)
+
+    except (ConfigError, ResolveError) as exc:
+        console.print(f"ERROR: {exc}", file=sys.stderr)
+        logger.error("fatal: %s", exc)
+        return 2
+    except KeyboardInterrupt:
+        console.print("\n已中断。已完成文件保留，未完成 .part 文件下次会尝试续传。")
+        logger.warning("interrupted by user")
+        return 130
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
