@@ -1,0 +1,707 @@
+"""Local planning, verified transfer, and concurrent download execution."""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import logging
+import math
+import random
+import re
+import socket
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+
+from core import (
+    ALLOWED_FILE_SUFFIXES,
+    USER_AGENT,
+    DownloadResult,
+    DownloadRunSummary,
+    DownloadTask,
+    LocalFile,
+    Options,
+    PlanSummary,
+    RemoteFile,
+    compare_versions,
+    human_bytes,
+    logical_base_name,
+    parse_version,
+)
+
+
+CHUNK_SIZE = 1024 * 1024
+CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+)", re.IGNORECASE)
+RETRIABLE_HTTP_CODES = {408, 425, 429}
+ERROR_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "text/xml")
+CDF_MAGICS = {bytes.fromhex("cdf30001"), bytes.fromhex("cdf26002"), bytes.fromhex("0000ffff")}
+
+
+class DownloadError(RuntimeError):
+    """Base class for transfer failures."""
+
+
+class TransientDownloadError(DownloadError):
+    """A remote transfer can be attempted again."""
+
+
+class RestartDownloadError(TransientDownloadError):
+    """The partial file is stale and the next attempt must start at zero."""
+
+
+class PermanentDownloadError(DownloadError):
+    """Retrying the same request cannot fix the failure."""
+
+
+class LocalFileError(DownloadError):
+    """A local filesystem problem should stop the run."""
+
+
+def now_text() -> str:
+    from datetime import datetime
+
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def ensure_within_root(root: Path, path: Path) -> Path:
+    try:
+        root_resolved = root.resolve(strict=False)
+        path_resolved = path.resolve(strict=False)
+        path_resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise LocalFileError(f"下载路径越出 download_dir: {path}") from exc
+    if path_resolved == root_resolved:
+        raise LocalFileError(f"下载文件不能直接覆盖 download_dir: {path}")
+    return path_resolved
+
+
+def _cdf_prefix_ok(prefix: bytes) -> bool:
+    return len(prefix) >= 8 and prefix[:4] in CDF_MAGICS
+
+
+def _cef_prefix_ok(prefix: bytes) -> bool:
+    if not prefix:
+        return False
+    stripped = prefix.lstrip().lower()
+    if stripped.startswith((b"<html", b"<!doctype", b"{", b"[", b"<?xml")):
+        return False
+    upper = prefix.upper()
+    return b"CEF" in upper or b"FILE_FORMAT_VERSION" in upper
+
+
+def _drain(handle) -> None:
+    while handle.read(CHUNK_SIZE):
+        pass
+
+
+def validate_data_file(path: Path, *, deep: bool = False) -> bool:
+    """Perform suffix-aware structural checks without scientific parsing."""
+
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        lower = path.name.lower()
+        if lower.endswith((".part", ".tmp")):
+            lower = lower.rsplit(".", 1)[0]
+        if lower.endswith(".cdf"):
+            with path.open("rb") as handle:
+                return _cdf_prefix_ok(handle.read(8))
+        if lower.endswith(".cef"):
+            with path.open("rb") as handle:
+                return _cef_prefix_ok(handle.read(64 * 1024))
+        if lower.endswith(".cdf.gz"):
+            with gzip.open(path, "rb") as handle:
+                prefix = handle.read(8)
+                if deep:
+                    _drain(handle)
+                return _cdf_prefix_ok(prefix)
+        if lower.endswith(".cef.gz"):
+            with gzip.open(path, "rb") as handle:
+                prefix = handle.read(64 * 1024)
+                if deep:
+                    _drain(handle)
+                return _cef_prefix_ok(prefix)
+        if lower.endswith(".tgz"):
+            with tarfile.open(path, "r:gz") as archive:
+                if deep:
+                    members = archive.getmembers()
+                else:
+                    members = [archive.next()]
+            return bool(members and members[0] is not None)
+    except (OSError, EOFError, gzip.BadGzipFile, tarfile.TarError):
+        return False
+    return False
+
+
+def local_file_from_path(download_dir: Path, path: Path) -> LocalFile | None:
+    if path.name.endswith((".part", ".tmp")) or not path.name.lower().endswith(ALLOWED_FILE_SUFFIXES):
+        return None
+    try:
+        rel_path = path.relative_to(download_dir)
+        ensure_within_root(download_dir, path)
+        size = path.stat().st_size
+    except (OSError, ValueError, LocalFileError):
+        return None
+    version_text, version = parse_version(path.name)
+    return LocalFile(path, rel_path, path.name, version_text, version, size, (*rel_path.parent.parts, logical_base_name(path.name)))
+
+
+def build_local_index(remote_files: list[RemoteFile], download_dir: Path) -> dict[tuple[str, ...], list[LocalFile]]:
+    index: dict[tuple[str, ...], list[LocalFile]] = {}
+    directories = {download_dir / item.local_rel_path.parent for item in remote_files}
+    for directory in directories:
+        ensure_within_root(download_dir, directory / "placeholder")
+        if not directory.is_dir():
+            continue
+        try:
+            paths = tuple(directory.iterdir())
+        except OSError as exc:
+            raise LocalFileError(f"无法读取本地目录 {directory}: {exc}") from exc
+        for path in paths:
+            if not path.is_file():
+                continue
+            local = local_file_from_path(download_dir, path)
+            if local is not None:
+                index.setdefault(local.logical_key, []).append(local)
+    return index
+
+
+def size_matches(local: LocalFile | Path, expected: int | None) -> bool:
+    path = local.path if isinstance(local, LocalFile) else local
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size <= 0 or (expected is not None and size != expected):
+        return False
+    return validate_data_file(path, deep=expected is None)
+
+
+def _dedupe_remote_files(remote_files: list[RemoteFile]) -> list[RemoteFile]:
+    unique: dict[Path, RemoteFile] = {}
+    for remote in remote_files:
+        existing = unique.get(remote.local_rel_path)
+        if existing is None:
+            unique[remote.local_rel_path] = remote
+        elif existing.remote_url != remote.remote_url:
+            raise PermanentDownloadError(
+                f"多个远程文件会写入同一路径: {remote.local_rel_path}\n{existing.remote_url}\n{remote.remote_url}"
+            )
+    return list(unique.values())
+
+
+def build_tasks(remote_files: list[RemoteFile], options: Options) -> tuple[list[DownloadTask], PlanSummary]:
+    remote_files = _dedupe_remote_files(remote_files)
+    local_index = build_local_index(remote_files, options.download_dir)
+    tasks: list[DownloadTask] = []
+    skipped_existing = skipped_newer = skipped_policy = need_download = need_update = unknown_warnings = 0
+    total_bytes = 0
+    missing_size = False
+
+    for remote in remote_files:
+        local_path = options.download_dir / remote.local_rel_path
+        ensure_within_root(options.download_dir, local_path)
+        temp_path = local_path.with_name(local_path.name + ".part")
+        local_versions = tuple(local_index.get(remote.logical_key, ()))
+        action, reason = "download", ""
+        replace_candidates: tuple[LocalFile, ...] = ()
+
+        if remote.version is None:
+            exact = local_file_from_path(options.download_dir, local_path) if local_path.exists() else None
+            if exact is not None and size_matches(exact, remote.size):
+                action, reason = "skip", "已存在同名完整文件"
+                skipped_existing += 1
+            else:
+                if local_versions:
+                    unknown_warnings += 1
+                need_download += 1
+        else:
+            newer = [item for item in local_versions if item.version is not None and compare_versions(item.version, remote.version) > 0 and size_matches(item, None)]
+            same = [item for item in local_versions if item.version is not None and compare_versions(item.version, remote.version) == 0 and size_matches(item, remote.size)]
+            older = [item for item in local_versions if item.version is not None and compare_versions(item.version, remote.version) < 0]
+            if newer:
+                action, reason = "skip", "本地已有完整的更高版本"
+                skipped_newer += 1
+                replace_candidates = tuple(older) if options.overwrite_lower_version else ()
+            elif same:
+                action, reason = "skip", "本地已有同版本完整文件"
+                skipped_existing += 1
+                replace_candidates = tuple(older) if options.overwrite_lower_version else ()
+            elif older and not options.overwrite_lower_version:
+                action, reason = "skip", "本地只有低版本，但 overwrite_lower_version=False"
+                skipped_policy += 1
+            else:
+                replace_candidates = tuple(older)
+                need_download += 1
+                need_update += int(bool(older))
+
+        if action == "download":
+            if remote.size is None:
+                missing_size = True
+            else:
+                total_bytes += remote.size
+
+        tasks.append(
+            DownloadTask(
+                source=remote.source,
+                mission=remote.mission,
+                spacecraft=remote.spacecraft,
+                user_path=remote.user_path,
+                resolved_remote_dir=remote.resolved_remote_dir,
+                remote_url=remote.remote_url,
+                local_path=local_path,
+                temp_path=temp_path,
+                file_name=remote.file_name,
+                year=remote.year,
+                month=remote.month,
+                version_text=remote.version_text,
+                version=remote.version,
+                size=remote.size,
+                logical_key=remote.logical_key,
+                action=action,
+                skip_reason=reason,
+                local_versions=local_versions,
+                replace_candidates=replace_candidates,
+            )
+        )
+
+    return tasks, PlanSummary(
+        total_remote_files=len(remote_files),
+        skipped_existing=skipped_existing,
+        skipped_newer_exists=skipped_newer,
+        skipped_lower_version_policy=skipped_policy,
+        need_download=need_download,
+        need_update=need_update,
+        unknown_version_warnings=unknown_warnings,
+        total_download_bytes=None if missing_size else total_bytes,
+    )
+
+
+def remove_lower_versions(files: tuple[LocalFile, ...], root: Path, logger: logging.Logger) -> int:
+    removed = 0
+    seen: set[Path] = set()
+    for item in files:
+        if item.path in seen:
+            continue
+        seen.add(item.path)
+        ensure_within_root(root, item.path)
+        try:
+            item.path.unlink()
+            removed += 1
+            logger.info("removed lower version: %s", item.path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise LocalFileError(f"无法清理低版本 {item.path}: {exc}") from exc
+    return removed
+
+
+def retry_wait(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            value = float(retry_after)
+            if math.isfinite(value) and value >= 0:
+                return min(300.0, value)
+        except ValueError:
+            pass
+    return min(120.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+
+
+def _header_length(headers, name: str) -> int | None:
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise PermanentDownloadError(f"无效 {name}: {raw!r}") from exc
+    if value < 0:
+        raise PermanentDownloadError(f"无效 {name}: {raw!r}")
+    return value
+
+
+def _parse_content_range(value: str | None) -> tuple[int, int, int]:
+    match = CONTENT_RANGE_RE.fullmatch((value or "").strip())
+    if not match:
+        raise PermanentDownloadError(f"缺失或无效 Content-Range: {value!r}")
+    start, end, total = (int(match.group(index)) for index in (1, 2, 3))
+    if start > end or end >= total:
+        raise PermanentDownloadError(f"无效 Content-Range: {value!r}")
+    return start, end, total
+
+
+def _response_validator(headers) -> tuple[str, str] | None:
+    etag = headers.get("ETag")
+    if etag and not etag.lstrip().startswith("W/"):
+        return "ETag", etag.strip()
+    last_modified = headers.get("Last-Modified")
+    if last_modified:
+        return "Last-Modified", last_modified.strip()
+    return None
+
+
+def _prepare_response(
+    response,
+    resume_from: int,
+    expected_size: int | None,
+    resume_validator: tuple[str, str] | None,
+) -> tuple[str, int | None, int | None]:
+    status = response.getcode()
+    content_type = response.headers.get("Content-Type", "").lower()
+    if any(marker in content_type for marker in ERROR_CONTENT_TYPES):
+        raise PermanentDownloadError(f"服务器返回错误文档 Content-Type={content_type}")
+    response_length = _header_length(response.headers, "Content-Length")
+
+    if resume_from:
+        if status == 200:
+            if expected_size is not None and response_length is not None and response_length != expected_size:
+                raise PermanentDownloadError(
+                    f"目录大小与响应 Content-Length 不一致: {expected_size} != {response_length}"
+                )
+            total = response_length if response_length is not None else expected_size
+            return "wb", total, response_length
+        if status != 206:
+            raise PermanentDownloadError(f"Range 请求收到异常 HTTP {status}")
+        response_validator = _response_validator(response.headers)
+        if resume_validator is None or response_validator != resume_validator:
+            raise RestartDownloadError(
+                f"续传校验标识不一致: expected={resume_validator!r}, response={response_validator!r}"
+            )
+        start, end, total = _parse_content_range(response.headers.get("Content-Range"))
+        if start != resume_from or end != total - 1:
+            raise PermanentDownloadError(
+                f"Content-Range 与断点不一致: 请求 {resume_from}，响应 {start}-{end}/{total}"
+            )
+        segment_length = end - start + 1
+        if response_length is not None and response_length != segment_length:
+            raise PermanentDownloadError(
+                f"Content-Length 与 Content-Range 不一致: {response_length} != {segment_length}"
+            )
+        if expected_size is not None and total != expected_size:
+            raise RestartDownloadError(f"续传总大小已变化: listing={expected_size}, response={total}")
+        return "ab", total, response_length
+
+    if status != 200:
+        raise PermanentDownloadError(f"未请求 Range 却收到 HTTP {status}")
+    if expected_size is not None and response_length is not None and response_length != expected_size:
+        raise PermanentDownloadError(
+            f"目录大小与响应 Content-Length 不一致: {expected_size} != {response_length}"
+        )
+    total = response_length if response_length is not None else expected_size
+    return "wb", total, response_length
+
+
+def _write_response(response, part_path: Path, mode: str, expected_response_bytes: int | None, cancel_event: threading.Event | None) -> int:
+    try:
+        handle = part_path.open(mode)
+    except OSError as exc:
+        raise LocalFileError(f"无法写入临时文件 {part_path}: {exc}") from exc
+    received = 0
+    reader = getattr(response, "read1", response.read)
+    with handle:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt
+            try:
+                chunk = reader(CHUNK_SIZE)
+            except (OSError, http.client.HTTPException) as exc:
+                raise TransientDownloadError(f"响应提前中断: {exc}") from exc
+            if not chunk:
+                break
+            try:
+                handle.write(chunk)
+            except OSError as exc:
+                raise LocalFileError(f"写入临时文件失败 {part_path}: {exc}") from exc
+            received += len(chunk)
+    if expected_response_bytes is not None and received != expected_response_bytes:
+        raise TransientDownloadError(f"响应提前结束: 收到 {received} bytes，应为 {expected_response_bytes} bytes")
+    return received
+
+
+def _resume_metadata_path(part_path: Path) -> Path:
+    return part_path.with_name(part_path.name + ".meta")
+
+
+def _remove_path(path: Path, description: str) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise LocalFileError(f"无法删除{description} {path}: {exc}") from exc
+
+
+def _remove_resume_metadata(part_path: Path) -> None:
+    _remove_path(_resume_metadata_path(part_path), "断点元数据")
+
+
+def _unlink_part(part_path: Path) -> None:
+    _remove_path(part_path, "无效临时文件")
+    _remove_resume_metadata(part_path)
+
+
+def _write_resume_metadata(part_path: Path, url: str, header: str, value: str) -> None:
+    metadata_path = _resume_metadata_path(part_path)
+    temp_path = metadata_path.with_name(metadata_path.name + ".tmp")
+    payload = {"url": url, "validator_header": header, "validator_value": value}
+    try:
+        temp_path.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
+        temp_path.replace(metadata_path)
+    except OSError as exc:
+        _remove_path(temp_path, "临时断点元数据")
+        raise LocalFileError(f"无法写入断点元数据 {metadata_path}: {exc}") from exc
+
+
+def _load_resume_metadata(part_path: Path, url: str) -> tuple[str, str] | None:
+    metadata_path = _resume_metadata_path(part_path)
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("metadata must be an object")
+        header = payload.get("validator_header")
+        value = payload.get("validator_value")
+        if (
+            payload.get("url") != url
+            or header not in {"ETag", "Last-Modified"}
+            or not isinstance(value, str)
+            or not value.strip()
+        ):
+            raise ValueError("metadata does not match the request")
+        return header, value
+    except FileNotFoundError:
+        _unlink_part(part_path)
+        return None
+    except OSError as exc:
+        raise LocalFileError(f"无法读取断点元数据 {metadata_path}: {exc}") from exc
+    except (ValueError, TypeError, json.JSONDecodeError):
+        _unlink_part(part_path)
+        return None
+
+
+def download_from_url(
+    task: DownloadTask,
+    url: str,
+    expected_size: int | None,
+    source: str,
+    options: Options,
+    console,
+    logger: logging.Logger,
+    attempt_limit: int | None = None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    ensure_within_root(options.download_dir, task.local_path)
+    ensure_within_root(options.download_dir, task.temp_path)
+    try:
+        task.local_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise LocalFileError(f"无法创建下载目录 {task.local_path.parent}: {exc}") from exc
+
+    if task.local_path.exists() and size_matches(task.local_path, expected_size):
+        return 0
+
+    part_path = task.temp_path
+    max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
+    for attempt in range(1, max_attempts + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise KeyboardInterrupt
+        resume_validator: tuple[str, str] | None = None
+        try:
+            part_exists = part_path.exists()
+            part_size = part_path.stat().st_size if part_exists else 0
+        except OSError as exc:
+            raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
+        if options.resume and part_exists and part_size > 0:
+            resume_validator = _load_resume_metadata(part_path, url)
+            resume_from = part_size if resume_validator is not None else 0
+        else:
+            resume_from = 0
+            if not part_exists:
+                _remove_resume_metadata(part_path)
+            elif part_size <= 0:
+                _unlink_part(part_path)
+            elif not options.resume:
+                _remove_resume_metadata(part_path)
+        if expected_size is not None and resume_from > expected_size:
+            _unlink_part(part_path)
+            resume_from = 0
+            resume_validator = None
+
+        headers = {"User-Agent": USER_AGENT}
+        if resume_from:
+            headers["Range"] = f"bytes={resume_from}-"
+            headers["If-Range"] = resume_validator[1]
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=options.timeout_seconds) as response:
+                mode, total_size, response_length = _prepare_response(
+                    response,
+                    resume_from,
+                    expected_size,
+                    resume_validator,
+                )
+                if mode == "wb":
+                    # A new validator must never coexist with bytes from an older object.
+                    _unlink_part(part_path)
+                    response_validator = _response_validator(response.headers)
+                    if response_validator is not None:
+                        _write_resume_metadata(part_path, url, *response_validator)
+                _write_response(response, part_path, mode, response_length, cancel_event)
+
+            try:
+                actual_size = part_path.stat().st_size
+            except OSError as exc:
+                raise LocalFileError(f"无法检查临时文件 {part_path}: {exc}") from exc
+            if total_size is not None and actual_size != total_size:
+                raise TransientDownloadError(f"大小校验失败: 本地 {actual_size} bytes, 远程 {total_size} bytes")
+            if not validate_data_file(part_path, deep=total_size is None):
+                _unlink_part(part_path)
+                if resume_from:
+                    raise RestartDownloadError(f"续传后文件结构校验失败，已清理断点: {task.file_name}")
+                raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt
+            try:
+                _remove_resume_metadata(part_path)
+                part_path.replace(task.local_path)
+                return task.local_path.stat().st_size
+            except OSError as exc:
+                raise LocalFileError(f"无法提交下载文件 {task.local_path}: {exc}") from exc
+
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and resume_from:
+                _unlink_part(part_path)
+                error: DownloadError = TransientDownloadError("HTTP 416，断点无效，已清理 .part")
+            elif exc.code in RETRIABLE_HTTP_CODES or 500 <= exc.code < 600:
+                error = TransientDownloadError(f"HTTP {exc.code}")
+            else:
+                raise PermanentDownloadError(f"HTTP {exc.code}") from exc
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        except PermanentDownloadError:
+            raise
+        except LocalFileError:
+            raise
+        except RestartDownloadError as exc:
+            _unlink_part(part_path)
+            error = exc
+            retry_after = None
+        except TransientDownloadError as exc:
+            error = exc
+            retry_after = None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.IncompleteRead) as exc:
+            error = TransientDownloadError(str(exc))
+            retry_after = None
+        except OSError as exc:
+            raise LocalFileError(f"本地文件操作失败: {exc}") from exc
+
+        logger.warning("download failed source=%s attempt=%s file=%s error=%s", source, attempt, task.file_name, error)
+        if attempt >= max_attempts:
+            raise error
+        delay = retry_wait(attempt, retry_after)
+        if options.progress:
+            console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {error}，等待 {delay:.0f}s")
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise KeyboardInterrupt
+        else:
+            time.sleep(delay)
+
+    raise TransientDownloadError("超过最大尝试次数")
+
+
+def execute_task(
+    task: DownloadTask,
+    options: Options,
+    console,
+    logger: logging.Logger,
+    cancel_event: threading.Event,
+) -> DownloadResult:
+    started = time.time()
+    if task.action == "skip":
+        removed = remove_lower_versions(task.replace_candidates, options.download_dir, logger) if options.overwrite_lower_version else 0
+        try:
+            size = task.local_path.stat().st_size if task.local_path.exists() else 0
+        except OSError as exc:
+            raise LocalFileError(f"无法读取已存在文件 {task.local_path}: {exc}") from exc
+        return DownloadResult("skipped", task.file_name, task.user_path, task.source, size, removed, time.time() - started, task.skip_reason)
+
+    try:
+        written = download_from_url(task, task.remote_url, task.size, task.source, options, console, logger, cancel_event=cancel_event)
+        removed = remove_lower_versions(task.replace_candidates, options.download_dir, logger) if options.overwrite_lower_version else 0
+        return DownloadResult("downloaded", task.file_name, task.user_path, task.source, written, removed, time.time() - started, "下载完成")
+    except LocalFileError:
+        raise
+    except DownloadError as exc:
+        logger.error("download failed file=%s source=%s error=%s", task.file_name, task.source, exc)
+        return DownloadResult("failed", task.file_name, task.user_path, task.source, 0, 0, time.time() - started, str(exc))
+
+
+def execute_downloads(
+    tasks: list[DownloadTask],
+    options: Options,
+    console,
+    logger: logging.Logger,
+    label: str | None = None,
+) -> DownloadRunSummary:
+    summary = DownloadRunSummary(total=len(tasks))
+    if not tasks:
+        return summary
+    if options.progress:
+        prefix = f"[下载 {label}] " if label else ""
+        console.print(f"{prefix}开始: {len(tasks)} 个文件，{options.max_concurrent} 并发，每文件最多尝试 {options.max_retries} 次")
+
+    cancel_event = threading.Event()
+    task_iter = iter(tasks)
+    pending: dict = {}
+    pool = ThreadPoolExecutor(max_workers=options.max_concurrent)
+
+    def submit_next() -> bool:
+        if cancel_event.is_set():
+            return False
+        try:
+            task = next(task_iter)
+        except StopIteration:
+            return False
+        future = pool.submit(execute_task, task, options, console, logger, cancel_event)
+        pending[future] = task
+        return True
+
+    try:
+        for _ in range(min(options.max_concurrent, len(tasks))):
+            submit_next()
+        completed = 0
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                pending.pop(future)
+                result = future.result()
+                completed += 1
+                summary.record(result)
+                if options.progress:
+                    if result.status == "downloaded":
+                        speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 else 0.0
+                        console.print(f"[{completed}/{len(tasks)}] {now_text()}  下载完成  {result.file_name}  ({human_bytes(result.bytes_written)}, {human_bytes(speed)}/s)")
+                    elif result.status == "skipped":
+                        console.print(f"[{completed}/{len(tasks)}] {now_text()}  已存在跳过  {result.file_name}  ({human_bytes(result.bytes_written)})")
+                    else:
+                        console.print(f"[{completed}/{len(tasks)}] {now_text()}  下载失败  {result.file_name}  ({result.message})")
+                submit_next()
+    except KeyboardInterrupt:
+        cancel_event.set()
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    except Exception:
+        cancel_event.set()
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return summary

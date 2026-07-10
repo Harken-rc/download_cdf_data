@@ -19,6 +19,7 @@ DOWNLOAD_OPTIONS = {
 
     # 最高会被限制为 5，避免对公开数据服务器造成过高压力。
     "max_concurrent": 5,
+    # 单文件最多尝试次数（包含第一次请求）。
     "max_retries": 5,
     "timeout_seconds": 60,
 
@@ -33,9 +34,6 @@ DOWNLOAD_OPTIONS = {
 
     "progress": True,
     "cache_remote_listing": True,
-
-    # 下载阶段某个源连续失败达到阈值后，本次运行的后续任务不再优先尝试该源。
-    "source_failover_threshold": 1,
 }
 
 

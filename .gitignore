@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+download_*.log
+*.part
+*.part.meta*
+.pytest_cache/
