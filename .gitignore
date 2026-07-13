@@ -4,3 +4,4 @@ download_*.log
 *.part
 *.part.meta*
 .pytest_cache/
+.DS_Store
