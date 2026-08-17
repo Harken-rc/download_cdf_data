@@ -1,6 +1,6 @@
 # MMS / Cluster 数据下载器
 
-这是一个只依赖 Python 标准库的数据下载器，用于按日期范围读取并下载 MMS 或 Cluster 的公开科学数据。程序按日历月处理任务，支持远程目录缓存、有限并发、断点续传、文件完整性检查和版本更新。
+这是一个只依赖 Python 标准库的数据下载器，用于按日期范围读取并下载 MMS 或 Cluster 的公开科学数据。程序按日历月处理任务，支持整月换源、远程目录缓存、有限并发、断点续传、文件完整性检查和版本更新。
 
 ## 运行环境
 
@@ -13,7 +13,7 @@
 - `config.py`：下载选项和数据请求，通常只修改这个文件。
 - `main.py`：命令行入口和运行编排。
 - `core.py`：配置校验、目标展开、日期和版本等公共逻辑。
-- `sources.py`：CDAWeb、MMS LASP SDC 和 Cluster ESA CSA 的远程读取适配器。
+- `sources.py`：SPDF、CDAWeb、MMS LASP SDC 和 Cluster ESA CSA 的远程读取适配器。
 - `downloads.py`：本地任务规划、下载、续传、完整性校验和版本清理。
 
 ## 快速开始
@@ -46,9 +46,9 @@
 | 字段 | 含义 |
 | --- | --- |
 | `download_dir` | 本地下载根目录。程序会在其下保留 mission、spacecraft、instrument、产品和年月层级。 |
-| `source_priority` | 远程**读取阶段**的数据源优先级，只支持 `cdaweb` 和 `official`。默认 `['cdaweb', 'official']`。 |
+| `source_priority` | 数据源尝试顺序，支持 `spdf`、`cdaweb` 和 `official`。默认 `['spdf', 'cdaweb', 'official']`。 |
 | `max_concurrent` | 同时下载的文件数，必须为正整数；为保护公共服务器，实际最高为 5。 |
-| `max_retries` | 单个文件遇到超时、429 或 5xx 等瞬时错误时的最大尝试次数，必须为正整数。永久性错误不会反复重试。 |
+| `max_retries` | 单次目录读取或单个文件遇到超时、429、5xx 等暂时性错误时的最大尝试次数，必须为正整数。永久性错误不会反复重试。 |
 | `timeout_seconds` | 每次远程请求的超时秒数，必须为正整数。 |
 | `confirm_before_download` | 为 `True` 时，正式下载前要求交互确认；`--yes` 可跳过。 |
 | `resume` | 为 `True` 时保留并尝试续传 `.part` 文件；服务器不支持 Range 时从头下载。 |
@@ -58,7 +58,15 @@
 
 配置类型会被严格校验。例如布尔字段必须写成 `True` 或 `False`，不能写成字符串 `"False"`；整数配置不能写成布尔值或小数。
 
-`source_priority` 只决定如何取得某个月的远程文件清单。前一个源被判定为不可用时才尝试后一个源；如果 CDAWeb 已成功读取该目标，就不会再访问 official 来补充文件。文件清单一旦确定，下载阶段也不会临时改用另一个源。若要强制只读 official，可设置：
+`source_priority` 同时控制目录读取和文件下载。一个月内的全部 spacecraft 和 products 必须共同使用同一个源；任一目标读取超时，或文件下载的可重试网络错误耗尽后，程序会让整月全部目标切换到下一源并重新解析。已经验证完成的本地文件会复用，未完成且绑定旧 URL 的 `.part` 不会跨源拼接。换源状态会延续到后续月份，避免重复等待已经不可用的源。
+
+默认顺序为：
+
+```python
+"source_priority": ["spdf", "cdaweb", "official"],
+```
+
+若要强制只读 official，可设置：
 
 ```python
 "source_priority": ["official"],
@@ -96,7 +104,7 @@ DOWNLOAD_REQUEST = {
 
 ## 月度处理顺序
 
-`time_range` 会展开为连续的日历月，首月和末月仍按实际起止日期过滤。程序先处理一个月内的全部 spacecraft 和 products，完成该月的读取、计划和下载后，再进入下一个月。这样可以限制单次远程清单和本地任务的规模，也便于从月度摘要定位问题。
+`time_range` 会展开为连续的日历月，首月和末月仍按实际起止日期过滤。程序先处理一个月内的全部 spacecraft 和 products，完成该月的读取、计划和下载后，再进入下一个月。一个月不会混用多个源：如果其中一个卫星触发换源，该月所有卫星都从下一源重新解析。
 
 典型保存路径为：
 
@@ -106,10 +114,12 @@ DOWNLOAD_REQUEST = {
 
 ## 数据源与 official 支持范围
 
-| mission | `cdaweb` | `official` |
-| --- | --- | --- |
-| MMS | 读取 NASA CDAWeb 公共目录，`data_tree` 必须与远程目录一致。 | 读取 LASP MMS SDC 公共目录；适用于 MMS 公共目录中存在且路径与请求一致的产品。 |
-| Cluster | 读取 NASA CDAWeb 公共目录，`data_tree` 必须与远程目录一致。 | 通过 ESA CSA 查询 C1-C4；当前只映射下面两个 EFW 产品，下载结果为 `.tgz`。 |
+| mission | `spdf` | `cdaweb` | `official` |
+| --- | --- | --- | --- |
+| MMS | 读取 NASA SPDF 永久归档 HTTPS 主机。 | 读取 NASA CDAWeb 公共目录。 | 读取 LASP MMS SDC 公共目录。 |
+| Cluster | 读取 NASA SPDF 永久归档 HTTPS 主机。 | 读取 NASA CDAWeb 公共目录。 | 通过 ESA CSA 查询 C1-C4；当前只映射下面两个 EFW 产品，下载结果为 `.tgz`。 |
+
+SPDF 和 CDAWeb 提供同一 NASA SPDF 归档的不同 HTTPS 主机入口，网络路由可能不同；official 对 MMS 指 LASP SDC。不同源的物理目录可以不同，例如 LASP burst 数据可能使用 `YYYY/MM/DD`，但本地始终归一化为 `YYYY/MM/<filename>`。
 
 Cluster official 当前支持：
 
@@ -170,9 +180,13 @@ dry-run 同样写日志。终端用于显示当前进度和摘要，日志用于
 
 ## 故障排查
 
-### CDAWeb 成功后没有访问 official
+### 前一个源成功后没有访问后面的源
 
-这是预期行为。official 是读取阶段的后备源，不是对 CDAWeb 成功结果的补集。先核对 `instrument`、`data_tree` 和日期；确认要改用 official 时，将 `source_priority` 改为 `["official"]` 后重新 dry-run。
+这是预期行为。后面的源是故障后备，不是前一个源结果的补集。只有目录读取发生暂时性网络故障，或文件下载的超时、429、5xx 等可重试错误耗尽时，整月才会换源。配置路径错误、可靠的无数据结果、本地文件错误和永久性 HTTP 错误不会触发换源。
+
+### 某个卫星超时后其他卫星也重新读取
+
+这是预期行为。程序以整月为换源单位，避免同一个月的 MMS2、MMS3、MMS4 分别来自不同源。换源时会保留已经完整验证的文件，重新规划后自动跳过它们。
 
 ### 报“请求日期无数据”
 
@@ -206,4 +220,4 @@ dry-run 同样写日志。终端用于显示当前进度和摘要，日志用于
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖严格配置校验、月份优先展开、路径边界、版本规划、200/206/416、断点续传、截断响应、错误文档、重试、数据源回退和运行级目录缓存。这里的文件格式检查属于轻量结构检查，不替代 CDF/CEF 专用工具进行科学内容校验。
+测试覆盖严格配置校验、月份优先展开、路径边界、版本规划、200/206/416、断点续传、截断响应、错误文档、重试、整月换源、跨源断点隔离、LASP 日目录归一化和运行级目录缓存。这里的文件格式检查属于轻量结构检查，不替代 CDF/CEF 专用工具进行科学内容校验。

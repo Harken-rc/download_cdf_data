@@ -62,6 +62,16 @@ class LocalFileError(DownloadError):
     """A local filesystem problem should stop the run."""
 
 
+class DownloadSourceUnavailable(DownloadError):
+    """A transient transfer failure requires the whole month to change source."""
+
+    def __init__(self, source: str, target: str, message: object) -> None:
+        self.source = source
+        self.target = target
+        self.detail = str(message)
+        super().__init__(f"{source} 在 {target} 下载失败: {message}")
+
+
 def now_text() -> str:
     from datetime import datetime
 
@@ -635,6 +645,8 @@ def execute_task(
         return DownloadResult("downloaded", task.file_name, task.user_path, task.source, written, removed, time.time() - started, "下载完成")
     except LocalFileError:
         raise
+    except TransientDownloadError:
+        raise
     except DownloadError as exc:
         logger.error("download failed file=%s source=%s error=%s", task.file_name, task.source, exc)
         return DownloadResult("failed", task.file_name, task.user_path, task.source, 0, 0, time.time() - started, str(exc))
@@ -677,8 +689,11 @@ def execute_downloads(
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                pending.pop(future)
-                result = future.result()
+                task = pending.pop(future)
+                try:
+                    result = future.result()
+                except TransientDownloadError as exc:
+                    raise DownloadSourceUnavailable(task.source, task.user_path, exc) from exc
                 completed += 1
                 summary.record(result)
                 if options.progress:

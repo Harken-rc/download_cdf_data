@@ -8,7 +8,7 @@ from unittest import mock
 
 import sources
 from config import DOWNLOAD_OPTIONS
-from core import DirectoryEntry, ResolveStats, UserTarget, validate_options
+from core import DirectoryEntry, ResolveStats, SourceGroupUnavailable, UserTarget, validate_options
 from sources import (
     DateTargetUnavailable,
     HttpDirectoryAdapter,
@@ -26,7 +26,7 @@ def _make_options(download_dir: Path, *, cache: bool = True):
     raw.update(
         {
             "download_dir": str(download_dir),
-            "source_priority": ["cdaweb", "official"],
+            "source_priority": ["spdf", "cdaweb", "official"],
             "max_concurrent": 1,
             "max_retries": 1,
             "timeout_seconds": 1,
@@ -57,10 +57,10 @@ class SourceFallbackTests(OfflineTestCase):
     def make_options(self, download_dir: Path):
         return _make_options(download_dir)
 
-    def make_target(self):
+    def make_target(self, spacecraft: str = "mms1"):
         return UserTarget(
-            parts=("mms", "mms1", "mec", "srvy", "l2", "epht89q", "2024", "01"),
-            user_path="mms/mms1/mec/srvy/l2/epht89q/2024/01",
+            parts=("mms", spacecraft, "mec", "srvy", "l2", "epht89q", "2024", "01"),
+            user_path=f"mms/{spacecraft}/mec/srvy/l2/epht89q/2024/01",
             year="2024",
             month="01",
         )
@@ -68,7 +68,7 @@ class SourceFallbackTests(OfflineTestCase):
     def make_remote(self):
         return SimpleNamespace(version=None, local_rel_path=Path("mms/mms1/data.cdf"))
 
-    def resolve_with(self, adapters: dict[str, _Adapter], options, *, console=None):
+    def resolve_with(self, adapters: dict[str, _Adapter], options, source: str, *, targets=None, console=None):
         requested_sources: list[str] = []
 
         def factory(source, *_args, **_kwargs):
@@ -77,14 +77,15 @@ class SourceFallbackTests(OfflineTestCase):
 
         with mock.patch.object(sources, "adapter_for", side_effect=factory):
             result = resolve_targets(
-                [self.make_target()],
+                targets or [self.make_target()],
                 options,
                 mock.Mock(spec=logging.Logger),
+                source=source,
                 console=console,
             )
         return result, requested_sources
 
-    def test_cdaweb_success_does_not_touch_official(self) -> None:
+    def test_one_selected_source_is_used_for_the_whole_group(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             remote = self.make_remote()
             cdaweb = _Adapter([remote])
@@ -93,6 +94,7 @@ class SourceFallbackTests(OfflineTestCase):
             (resolved, _stats), requested = self.resolve_with(
                 {"cdaweb": cdaweb, "official": official},
                 self.make_options(Path(temp_dir)),
+                "cdaweb",
             )
 
             self.assertEqual([remote], resolved)
@@ -105,24 +107,32 @@ class SourceFallbackTests(OfflineTestCase):
             self.resolve_with(
                 {"cdaweb": _Adapter([self.make_remote()]), "official": _Adapter([])},
                 self.make_options(Path(temp_dir)),
+                "cdaweb",
                 console=console,
             )
             console.print.assert_not_called()
 
-    def test_source_unavailable_is_the_only_condition_that_falls_back(self) -> None:
+    def test_one_spacecraft_timeout_aborts_the_whole_selected_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             remote = self.make_remote()
-            cdaweb = _Adapter(error=SourceUnavailable("temporary listing failure"))
-            official = _Adapter([remote])
+            adapter = _Adapter()
 
-            (resolved, _stats), requested = self.resolve_with(
-                {"cdaweb": cdaweb, "official": official},
-                self.make_options(Path(temp_dir)),
-            )
+            def resolve(target):
+                adapter.calls += 1
+                if target.parts[1] == "mms3":
+                    raise SourceUnavailable("timeout")
+                return [remote]
 
-            self.assertEqual([remote], resolved)
-            self.assertEqual(["cdaweb", "official"], requested)
-            self.assertEqual(1, official.calls)
+            adapter.resolve_target = resolve
+            with self.assertRaises(SourceGroupUnavailable) as caught:
+                self.resolve_with(
+                    {"spdf": adapter},
+                    self.make_options(Path(temp_dir)),
+                    "spdf",
+                    targets=[self.make_target("mms2"), self.make_target("mms3"), self.make_target("mms4")],
+                )
+            self.assertIn("mms3", str(caught.exception))
+            self.assertEqual(2, adapter.calls)
 
     def test_date_target_unavailable_does_not_fall_back(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -132,6 +142,7 @@ class SourceFallbackTests(OfflineTestCase):
             (resolved, stats), requested = self.resolve_with(
                 {"cdaweb": cdaweb, "official": official},
                 self.make_options(Path(temp_dir)),
+                "cdaweb",
             )
 
             self.assertEqual([], resolved)
@@ -148,30 +159,52 @@ class SourceFallbackTests(OfflineTestCase):
                 self.resolve_with(
                     {"cdaweb": cdaweb, "official": official},
                     self.make_options(Path(temp_dir)),
+                    "cdaweb",
                 )
 
             self.assertEqual(0, official.calls)
 
-    def test_primary_network_failure_plus_fallback_no_data_is_not_a_clean_skip(self) -> None:
+    def test_spdf_uses_the_permanent_archive_host(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            cdaweb = _Adapter(error=SourceUnavailable("network down"))
-            official = _Adapter(error=DateTargetUnavailable("no files"))
-            with self.assertRaises(ResolveError):
-                self.resolve_with(
-                    {"cdaweb": cdaweb, "official": official},
-                    self.make_options(Path(temp_dir)),
-                )
-            self.assertEqual(1, official.calls)
+            adapter = sources.SpdfSourceAdapter(
+                self.make_options(Path(temp_dir)), ResolveStats(), mock.Mock(spec=logging.Logger)
+            )
+            self.assertEqual("https://spdf.gsfc.nasa.gov/pub/data/mms/", adapter.mission_root("mms"))
 
-    def test_primary_network_failure_plus_empty_fallback_is_not_a_clean_skip(self) -> None:
+    def test_official_day_directories_are_flattened_into_the_local_month(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            cdaweb = _Adapter(error=SourceUnavailable("network down"))
-            official = _Adapter([])
-            with self.assertRaises(ResolveError):
-                self.resolve_with(
-                    {"cdaweb": cdaweb, "official": official},
-                    self.make_options(Path(temp_dir)),
-                )
+            adapter = sources.MmsOfficialSourceAdapter(
+                self.make_options(Path(temp_dir)), ResolveStats(), mock.Mock(spec=logging.Logger)
+            )
+            target = UserTarget(
+                parts=("mms", "mms2", "fgm", "brst", "l2", "2022", "12"),
+                user_path="mms/mms2/fgm/brst/l2/2022/12",
+                year="2022",
+                month="12",
+            )
+            prefix = [
+                DirectoryEntry(name, f"https://example.invalid/{name}/", True)
+                for name in ("mms2", "fgm", "brst", "l2", "2022")
+            ]
+            month = DirectoryEntry("12", "https://example.invalid/2022/12/", True)
+            day = DirectoryEntry("13", "https://example.invalid/2022/12/13/", True)
+            file_entry = DirectoryEntry(
+                "mms2_fgm_brst_l2_20221213123453_v5.377.0.cdf",
+                "https://example.invalid/2022/12/13/mms2_fgm_brst_l2_20221213123453_v5.377.0.cdf",
+                False,
+                123,
+            )
+            with mock.patch.object(adapter, "match_dir", side_effect=prefix), mock.patch.object(
+                adapter, "list_dirs", return_value=[month]
+            ), mock.patch.object(adapter, "list_entries", side_effect=[[day], [file_entry]]):
+                files = adapter.resolve_target(target)
+
+            self.assertEqual(1, len(files))
+            self.assertEqual(
+                Path("mms/mms2/fgm/brst/l2/2022/12") / file_entry.name,
+                files[0].local_rel_path,
+            )
+            self.assertEqual(day.url, files[0].resolved_remote_dir)
 
     def test_directory_matching_does_not_accept_a_unique_substring(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -282,6 +315,54 @@ class ResolverCacheTests(OfflineTestCase):
 
 
 class SourceResponseValidationTests(OfflineTestCase):
+    def test_transient_directory_http_error_is_retried_before_switching_source(self) -> None:
+        requests = 0
+
+        def callback(handler):
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                send_response(handler, 503, b"")
+            else:
+                send_response(handler, 200, b'<a href="data.cdf">data.cdf</a> 32', content_type="text/html")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            raw = dict(DOWNLOAD_OPTIONS)
+            raw.update(
+                {
+                    "download_dir": temp_dir,
+                    "source_priority": ["spdf", "cdaweb", "official"],
+                    "max_concurrent": 1,
+                    "max_retries": 2,
+                    "timeout_seconds": 1,
+                    "confirm_before_download": False,
+                    "resume": True,
+                    "overwrite_lower_version": True,
+                    "progress": False,
+                    "cache_remote_listing": True,
+                }
+            )
+            adapter = sources.CdawebSourceAdapter(
+                validate_options(raw), ResolveStats(), mock.Mock(spec=logging.Logger)
+            )
+            with mock.patch.object(sources.time, "sleep", return_value=None):
+                entries = adapter.list_entries(server.url + "/")
+
+            self.assertEqual(2, requests)
+            self.assertEqual(["data.cdf"], [entry.name for entry in entries])
+
+    def test_permanent_directory_http_error_does_not_switch_source(self) -> None:
+        def callback(handler):
+            send_response(handler, 403, b"")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            adapter = sources.CdawebSourceAdapter(
+                _make_options(Path(temp_dir)), ResolveStats(), mock.Mock(spec=logging.Logger)
+            )
+            with self.assertRaises(ResolveError) as caught:
+                adapter.fetch_text(server.url)
+            self.assertNotIsInstance(caught.exception, SourceUnavailable)
+
     def test_http_directory_json_response_is_source_unavailable(self) -> None:
         def callback(handler):
             send_response(handler, 200, b'{"error":"maintenance"}', content_type="application/json")

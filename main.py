@@ -20,12 +20,13 @@ from core import (
     Options,
     PlanSummary,
     ResolveError,
+    SourceGroupUnavailable,
     UserTarget,
     human_bytes,
     validate_and_expand_request,
     validate_options,
 )
-from downloads import DownloadError, LocalFileError, build_tasks, execute_downloads
+from downloads import DownloadError, DownloadSourceUnavailable, LocalFileError, build_tasks, execute_downloads
 from sources import ResolverSession, resolve_targets
 
 
@@ -66,7 +67,7 @@ def setup_logger() -> tuple[logging.Logger, Path]:
 
 
 def source_label(source: str) -> str:
-    return "CDAWeb" if source == "cdaweb" else source
+    return {"spdf": "SPDF", "cdaweb": "CDAWeb"}.get(source, source)
 
 
 def print_config_summary(options: Options, console: Console) -> None:
@@ -167,7 +168,7 @@ def print_final_summary(
     console.print(f"  下载失败: {overall.failed}")
     console.print(f"  下载数据量: {human_bytes(overall.bytes_written)}")
     console.print(f"  无数据目标: {no_data_targets}")
-    console.print(f"  数据源读取失败并回退: {source_read_failures}")
+    console.print(f"  数据源切换: {source_read_failures}")
     console.print(f"  清理低版本: {overall.removed_lower}")
     console.print(f"  日志: {log_path}")
     if overall.failures:
@@ -191,7 +192,7 @@ def print_dry_run_summary(
     console.print(f"  需要高版本更新: {totals['need_update']}")
     console.print(f"  已存在/策略跳过: {totals['skipped']}")
     console.print(f"  无数据目标: {no_data_targets}")
-    console.print(f"  数据源读取失败并回退: {source_read_failures}")
+    console.print(f"  数据源切换: {source_read_failures}")
     console.print(f"  日志: {log_path}")
 
 
@@ -209,43 +210,100 @@ def run_targets_monthly(
     total_no_data = 0
     processed_targets = 0
     plan_totals = {"remote": 0, "need_download": 0, "need_update": 0, "skipped": 0}
+    active_source_index = 0
+    source_switches = 0
 
     for month_index, (month_key, month_targets) in enumerate(groups, 1):
-        skipped_before = session.stats.skipped_date_targets
-        remote_files, _stats = resolve_targets(
-            month_targets,
-            options,
-            logger,
-            console=console,
-            progress_start=processed_targets + 1,
-            progress_total=len(targets),
-            session=session,
-        )
-        processed_targets += len(month_targets)
-        no_data = session.stats.skipped_date_targets - skipped_before
-        total_no_data += no_data
-        tasks, plan = build_tasks(remote_files, options)
-        plan_totals["remote"] += plan.total_remote_files
-        plan_totals["need_download"] += plan.need_download
-        plan_totals["need_update"] += plan.need_update
-        plan_totals["skipped"] += skipped_plan_count(plan)
-        print_month_plan(month_index, len(groups), month_key, plan, (item.source for item in remote_files), no_data, console)
+        source_errors: list[str] = []
+        while active_source_index < len(options.source_priority):
+            source = options.source_priority[active_source_index]
+            skipped_before = session.stats.skipped_date_targets
+            warnings_before = len(session.stats.warnings)
+            try:
+                remote_files, _stats = resolve_targets(
+                    month_targets,
+                    options,
+                    logger,
+                    source=source,
+                    console=console,
+                    progress_start=processed_targets + 1,
+                    progress_total=len(targets),
+                    session=session,
+                )
+            except SourceGroupUnavailable as exc:
+                session.stats.skipped_date_targets = skipped_before
+                del session.stats.warnings[warnings_before:]
+                source_errors.append(str(exc))
+                active_source_index += 1
+                if active_source_index >= len(options.source_priority):
+                    details = "\n".join(source_errors)
+                    raise ResolveError(
+                        f"{month_key[0]}-{month_key[1]} 的全部数据源均不可用:\n{details}"
+                    ) from exc
+                source_switches += 1
+                next_source = options.source_priority[active_source_index]
+                console.print(
+                    f"[{month_key[0]}-{month_key[1]}] {source_label(source)} 失败，"
+                    f"全部卫星切换到 {source_label(next_source)}"
+                )
+                logger.warning(
+                    "month source switch month=%s-%s from=%s to=%s reason=%s",
+                    month_key[0], month_key[1], source, next_source, exc,
+                )
+                continue
 
-        if not should_download:
-            continue
+            no_data = session.stats.skipped_date_targets - skipped_before
+            tasks, plan = build_tasks(remote_files, options)
+            print_month_plan(
+                month_index, len(groups), month_key, plan,
+                (item.source for item in remote_files), no_data, console,
+            )
 
-        try:
-            options.download_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
-        month_summary = execute_downloads(tasks, options, console, logger, label=f"{month_key[0]}-{month_key[1]}")
-        overall.add(month_summary)
-        print_month_summary(month_index, len(groups), month_key, month_summary, no_data, console)
+            if should_download:
+                try:
+                    options.download_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
+                try:
+                    month_summary = execute_downloads(
+                        tasks, options, console, logger, label=f"{month_key[0]}-{month_key[1]}"
+                    )
+                except DownloadSourceUnavailable as exc:
+                    session.stats.skipped_date_targets = skipped_before
+                    del session.stats.warnings[warnings_before:]
+                    source_errors.append(str(exc))
+                    active_source_index += 1
+                    if active_source_index >= len(options.source_priority):
+                        details = "\n".join(source_errors)
+                        raise DownloadError(
+                            f"{month_key[0]}-{month_key[1]} 的全部数据源均无法完成下载:\n{details}"
+                        ) from exc
+                    source_switches += 1
+                    next_source = options.source_priority[active_source_index]
+                    console.print(
+                        f"[{month_key[0]}-{month_key[1]}] {source_label(source)} 下载超时，"
+                        f"全部卫星切换到 {source_label(next_source)}"
+                    )
+                    logger.warning(
+                        "month download source switch month=%s-%s from=%s to=%s reason=%s",
+                        month_key[0], month_key[1], source, next_source, exc,
+                    )
+                    continue
+                overall.add(month_summary)
+                print_month_summary(month_index, len(groups), month_key, month_summary, no_data, console)
+
+            plan_totals["remote"] += plan.total_remote_files
+            plan_totals["need_download"] += plan.need_download
+            plan_totals["need_update"] += plan.need_update
+            plan_totals["skipped"] += skipped_plan_count(plan)
+            total_no_data += no_data
+            processed_targets += len(month_targets)
+            break
 
     if not should_download:
-        print_dry_run_summary(plan_totals, total_no_data, session.stats.source_unavailable, log_path, console)
+        print_dry_run_summary(plan_totals, total_no_data, source_switches, log_path, console)
         return 0
-    print_final_summary(overall, total_no_data, session.stats.source_unavailable, log_path, console, logger)
+    print_final_summary(overall, total_no_data, source_switches, log_path, console, logger)
     return 1 if overall.failed else 0
 
 

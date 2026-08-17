@@ -40,6 +40,16 @@ class SourceUnavailable(ResolveError):
     """A source cannot currently be read."""
 
 
+class SourceGroupUnavailable(ResolveError):
+    """One target made the selected source unusable for the whole target group."""
+
+    def __init__(self, source: str, target: str, message: object) -> None:
+        self.source = source
+        self.target = target
+        self.detail = str(message)
+        super().__init__(f"{source} 在 {target} 读取失败: {message}")
+
+
 @dataclass(frozen=True)
 class Options:
     download_dir: Path
@@ -358,7 +368,7 @@ def validate_options(raw: dict) -> Options:
     if not all(isinstance(item, str) and item.strip() for item in priorities):
         raise ConfigError("source_priority 内必须都是非空字符串。")
     source_priority = tuple(item.strip().lower() for item in priorities)
-    invalid = [item for item in source_priority if item not in {"cdaweb", "official"}]
+    invalid = [item for item in source_priority if item not in {"spdf", "cdaweb", "official"}]
     if invalid:
         raise ConfigError(f"source_priority 包含不支持的数据源: {invalid}")
     if len(set(source_priority)) != len(source_priority):

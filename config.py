@@ -11,11 +11,11 @@ from __future__ import annotations
 DOWNLOAD_OPTIONS = {
     # 本地下载根目录；程序会在下面保留 mission/spacecraft/instrument/... 层级。
     # Windows/WSL 示例: "/mnt/g/data"
-    "download_dir": "/mnt/g/data",
+    "download_dir": "/Volumes/KIOXIA/data",
 
-    # 每个月先尝试 CDAWeb；只有 CDAWeb 读取失败时才尝试 official。
-    # 当前 official 备用源支持 MMS LASP SDC 公开目录。
-    "source_priority": ["cdaweb", "official"],
+    # 每个月的全部卫星共用一个源；任一卫星超时后，全体依次切换到下一源。
+    # 换源状态会延续到后续月份，不再反复等待已失败的源。
+    "source_priority": ["spdf", "cdaweb", "official"],
 
     # 最高会被限制为 5，避免对公开数据服务器造成过高压力。
     "max_concurrent": 5,
@@ -63,14 +63,12 @@ DOWNLOAD_OPTIONS = {
 #   不要把年份、月份写进 data_tree，时间统一写在 time_range。
 DOWNLOAD_REQUEST = {
     "mission": "mms",
-    "spacecraft": ["mms1", "mms2", "mms3", "mms4"],
-    "instrument": "mec",
-    "time_range": ("2022-10-01", "2026-06-30"),
+    "spacecraft": ["mms2", "mms3", "mms4"],
+    "instrument": "fgm",
+    "time_range": ("2025-05-01", "2026-04-01"),
     "data_tree": {
-        "srvy": {
-            "l2": {
-                "epht89q": {},
-            },
+        "brst": {
+            "l2": {},
         },
     },
 }

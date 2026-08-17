@@ -28,6 +28,7 @@ from core import (
     ResolveError,
     ResolveStats,
     SourceUnavailable,
+    SourceGroupUnavailable,
     UserTarget,
     file_date_from_name,
     infer_year_month,
@@ -71,18 +72,40 @@ class HttpDirectoryAdapter:
         return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
     def fetch_text(self, url: str) -> str:
-        try:
-            with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
-                content_type = response.headers.get("Content-Type", "").lower()
-                if any(marker in content_type for marker in ("application/json", "application/xml", "text/xml")):
-                    raise SourceUnavailable(f"{self.source} 目录返回错误文档 Content-Type={content_type}: {url}")
-                return response.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                raise ResolveError(f"远程目录不存在: {url}") from exc
-            raise SourceUnavailable(f"{self.source} 目录读取失败 HTTP {exc.code}: {url}") from exc
-        except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-            raise SourceUnavailable(f"{self.source} 目录读取超时或网络失败: {url}: {exc}") from exc
+        for attempt in range(1, self.options.max_retries + 1):
+            try:
+                with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    if any(marker in content_type for marker in ("application/json", "application/xml", "text/xml")):
+                        raise SourceUnavailable(
+                            f"{self.source} 目录返回错误文档 Content-Type={content_type}: {url}"
+                        )
+                    return response.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise ResolveError(f"远程目录不存在: {url}") from exc
+                if exc.code in {408, 425, 429} or 500 <= exc.code < 600:
+                    error = SourceUnavailable(f"{self.source} 目录读取失败 HTTP {exc.code}: {url}")
+                else:
+                    raise ResolveError(f"远程目录读取被拒绝 HTTP {exc.code}: {url}") from exc
+            except SourceUnavailable as exc:
+                error = exc
+            except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+                error = SourceUnavailable(f"{self.source} 目录读取超时或网络失败: {url}: {exc}")
+
+            self.logger.warning(
+                "directory read failed source=%s attempt=%s/%s url=%s error=%s",
+                self.source,
+                attempt,
+                self.options.max_retries,
+                url,
+                error,
+            )
+            if attempt >= self.options.max_retries:
+                raise error
+            time.sleep(min(2 ** (attempt - 1), 10) + random.uniform(0.0, 0.5))
+
+        raise SourceUnavailable(f"{self.source} 目录读取超过最大尝试次数: {url}")
 
     def _safe_name(self, name: str, url: str) -> str | None:
         try:
@@ -248,6 +271,7 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
         fallback_month: str | None,
     ) -> list[RemoteFile]:
         files: list[RemoteFile] = []
+        local_rel_parts = self.local_rel_parts(mission, target.parts[1:])
         for entry in self.list_entries(url):
             if entry.is_dir:
                 files.extend(self.collect_files_recursive(entry.url, mission, (*rel_parts, entry.name), target, fallback_year, fallback_month))
@@ -263,8 +287,7 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
 
             year, month = infer_year_month(entry.name, rel_parts, fallback_year, fallback_month)
             version_text, version = parse_version(entry.name)
-            local_parts = self.local_rel_parts(mission, rel_parts)
-            logical_key = (*local_parts, logical_base_name(entry.name))
+            logical_key = (*local_rel_parts, logical_base_name(entry.name))
             spacecraft = next((part for part in target.parts if re.fullmatch(r"(?:mms|c)\d+", part.lower())), None)
             files.append(
                 RemoteFile(
@@ -274,7 +297,7 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
                     user_path=target.user_path,
                     resolved_remote_dir=url,
                     remote_url=entry.url,
-                    local_rel_path=Path(*local_parts) / entry.name,
+                    local_rel_path=Path(*local_rel_parts) / entry.name,
                     file_name=entry.name,
                     year=year,
                     month=month,
@@ -293,6 +316,11 @@ class CdawebSourceAdapter(GenericHttpSourceAdapter):
 
     def mission_root(self, mission: str) -> str:
         return f"{self.root_url.rstrip('/')}/{mission}/"
+
+
+class SpdfSourceAdapter(CdawebSourceAdapter):
+    source = "spdf"
+    root_url = "https://spdf.gsfc.nasa.gov/pub/data"
 
 
 class MmsOfficialSourceAdapter(GenericHttpSourceAdapter):
@@ -429,6 +457,8 @@ class EsaCsaSourceAdapter:
 
 
 def adapter_for(source: str, mission: str, options: Options, stats: ResolveStats, logger: logging.Logger):
+    if source == "spdf":
+        return SpdfSourceAdapter(options, stats, logger)
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
     if source == "official" and mission == "mms":
@@ -478,13 +508,14 @@ def _short_message(message: object, limit: int = 180) -> str:
 
 
 def _source_label(source: str) -> str:
-    return "CDAWeb" if source == "cdaweb" else source
+    return {"spdf": "SPDF", "cdaweb": "CDAWeb"}.get(source, source)
 
 
 def resolve_targets(
     targets: list[UserTarget],
     options: Options,
     logger: logging.Logger,
+    source: str,
     console=None,
     progress_start: int = 1,
     progress_total: int | None = None,
@@ -498,63 +529,38 @@ def resolve_targets(
         display_index = progress_start + local_index - 1
         prefix = f"[读取 {display_index}/{total_targets}] {target.user_path}"
         mission = target.parts[0].lower()
-        source_errors: list[str] = []
-        target_files: list[RemoteFile] | None = None
-
-        for source in options.source_priority:
+        if console is not None and options.progress:
+            console.print(f"{prefix}  尝试 {_source_label(source)}...")
+        try:
+            adapter = resolver.adapter(source, mission)
+            files = select_latest_remote(adapter.resolve_target(target), resolver.stats)
+        except AmbiguityError:
+            raise
+        except DateTargetUnavailable as exc:
+            resolver.stats.skipped_date_targets += 1
+            resolver.stats.add_warning(str(exc))
+            logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  尝试 {_source_label(source)}...")
-            try:
-                adapter = resolver.adapter(source, mission)
-                files = select_latest_remote(adapter.resolve_target(target), resolver.stats)
-            except AmbiguityError:
-                raise
-            except DateTargetUnavailable as exc:
-                if source_errors:
-                    details = "\n".join([*source_errors, f"{source}: {exc}"])
-                    raise ResolveError(
-                        f"前序数据源读取失败，后备源又报告无数据，无法可靠确认目标状态: "
-                        f"{target.user_path}\n{details}"
-                    ) from exc
-                resolver.stats.skipped_date_targets += 1
-                resolver.stats.add_warning(str(exc))
-                logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
-                if console is not None and options.progress:
-                    console.print(f"{prefix}  {_source_label(source)} 无该时间数据，跳过")
-                target_files = []
-                break
-            except SourceUnavailable as exc:
-                resolver.stats.source_unavailable += 1
-                source_errors.append(f"{source}: {exc}")
-                logger.warning("source unavailable for %s via %s: %s", target.user_path, source, exc)
-                if console is not None and options.progress:
-                    console.print(f"{prefix}  {_source_label(source)} 读取失败: {_short_message(exc)}")
-                continue
-            except ResolveError:
-                raise
-
-            if not files:
-                if source_errors:
-                    details = "\n".join([*source_errors, f"{source}: 正常响应但没有返回文件"])
-                    raise ResolveError(
-                        f"前序数据源读取失败，后备源返回空清单，无法可靠确认目标状态: "
-                        f"{target.user_path}\n{details}"
-                    )
-                resolver.stats.skipped_date_targets += 1
-                message = f"{source} 正常响应但没有返回文件: {target.user_path}"
-                resolver.stats.add_warning(message)
-                logger.warning(message)
-                target_files = []
-                break
-            target_files = files
+                console.print(f"{prefix}  {_source_label(source)} 无该时间数据，跳过")
+            continue
+        except SourceUnavailable as exc:
+            resolver.stats.source_unavailable += 1
+            logger.warning("source unavailable for group target=%s source=%s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  {_source_label(source)} 解析到 {len(files)} 个远程文件")
-            break
+                console.print(f"{prefix}  {_source_label(source)} 读取失败: {_short_message(exc)}")
+            raise SourceGroupUnavailable(source, target.user_path, exc) from exc
+        except ResolveError:
+            raise
 
-        if target_files is None:
-            details = "\n".join(source_errors) or "所有数据源均未返回文件"
-            raise ResolveError(f"所有数据源都无法读取目标: {target.user_path}\n{details}")
-        resolved.extend(target_files)
+        if not files:
+            resolver.stats.skipped_date_targets += 1
+            message = f"{source} 正常响应但没有返回文件: {target.user_path}"
+            resolver.stats.add_warning(message)
+            logger.warning(message)
+            continue
+        if console is not None and options.progress:
+            console.print(f"{prefix}  {_source_label(source)} 解析到 {len(files)} 个远程文件")
+        resolved.extend(files)
 
     resolver.stats.remote_files += len(resolved)
     return resolved, resolver.stats

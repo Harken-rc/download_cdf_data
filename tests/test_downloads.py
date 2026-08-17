@@ -10,7 +10,16 @@ from unittest import mock
 import downloads
 from config import DOWNLOAD_OPTIONS
 from core import validate_options
-from downloads import DownloadTask, LocalFileError, build_tasks, download_from_url, execute_downloads, size_matches
+from downloads import (
+    DownloadSourceUnavailable,
+    DownloadTask,
+    LocalFileError,
+    TransientDownloadError,
+    build_tasks,
+    download_from_url,
+    execute_downloads,
+    size_matches,
+)
 
 from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
@@ -524,6 +533,43 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(1, summary.downloaded)
             self.assertEqual(0, summary.failed)
             self.assertEqual(len(CDF_PAYLOAD), summary.bytes_written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+
+    def test_exhausted_transient_failure_requests_a_month_source_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://example.invalid/data.cdf")
+            with mock.patch.object(downloads, "download_from_url", side_effect=TransientDownloadError("timeout")):
+                with self.assertRaises(DownloadSourceUnavailable) as caught:
+                    execute_downloads(
+                        [task], options, mock.Mock(), mock.Mock(spec=logging.Logger), label="2024-01"
+                    )
+            self.assertEqual("cdaweb", caught.exception.source)
+
+    def test_partial_file_bound_to_an_old_source_is_restarted_on_a_new_source(self) -> None:
+        requests = []
+
+        def callback(handler):
+            requests.append(handler.headers.get("Range"))
+            send_response(handler, 200, CDF_PAYLOAD, extra_headers={"ETag": '"new-source"'})
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, server.url)
+            task.temp_path.parent.mkdir(parents=True, exist_ok=True)
+            task.temp_path.write_bytes(CDF_PAYLOAD[:16])
+            downloads._write_resume_metadata(
+                task.temp_path,
+                "https://old-source.invalid/data.cdf",
+                "ETag",
+                '"old-source"',
+            )
+
+            self.run_download(task, options, expected_size=len(CDF_PAYLOAD), attempts=1)
+
+            self.assertEqual([None], requests)
             self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
 
     def test_403_and_404_are_permanent_and_are_not_retried(self) -> None:

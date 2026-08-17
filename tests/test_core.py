@@ -64,19 +64,26 @@ class OptionsValidationTests(OfflineTestCase):
             with self.assertRaises(ConfigError):
                 validate_options(raw)
 
+    def test_spdf_is_a_supported_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw = self.valid_options(Path(temp_dir))
+            raw["source_priority"] = ["spdf", "cdaweb", "official"]
+            options = validate_options(raw)
+            self.assertEqual(("spdf", "cdaweb", "official"), options.source_priority)
+
 
 class RequestExpansionTests(OfflineTestCase):
-    def test_default_request_expands_to_180_targets_month_first(self) -> None:
+    def test_default_request_expands_month_first(self) -> None:
         targets = validate_and_expand_request(copy.deepcopy(DOWNLOAD_REQUEST))
 
-        self.assertEqual(180, len(targets))
+        self.assertEqual(123, len(targets))
         self.assertEqual(
             [
-                ("mms1", "2022", "10"),
-                ("mms2", "2022", "10"),
-                ("mms3", "2022", "10"),
-                ("mms4", "2022", "10"),
-                ("mms1", "2022", "11"),
+                ("mms2", "2022", "12"),
+                ("mms3", "2022", "12"),
+                ("mms4", "2022", "12"),
+                ("mms2", "2023", "01"),
+                ("mms3", "2023", "01"),
             ],
             [(target.parts[1], target.year, target.month) for target in targets[:5]],
         )
