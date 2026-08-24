@@ -65,7 +65,7 @@ DOWNLOAD_REQUEST = {
     "mission": "mms",
     "spacecraft": ["mms2", "mms3", "mms4"],
     "instrument": "fgm",
-    "time_range": ("2025-05-01", "2026-04-01"),
+    "time_range": ("2026-01-01", "2026-04-01"),
     "data_tree": {
         "brst": {
             "l2": {},
