@@ -16,27 +16,10 @@ DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
     "$time_range": ("2026-01-01", "2026-04-01"),
 
-    "mms": {
-        "mms2": {
-            "fgm": {
-                "brst": {
-                    "l2": {},
+    "omni": {
+            "omni_cdaweb": {
+                "hro2_1min": {
                 },
             },
-        },
-        "mms3": {
-            "fgm": {
-                "brst": {
-                    "l2": {},
-                },
-            },
-        },
-        "mms4": {
-            "fgm": {
-                "brst": {
-                    "l2": {},
-                },
-            },
-        },
-    },
-}
+        }
+    }

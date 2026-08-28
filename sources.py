@@ -57,10 +57,6 @@ def parse_size_from_listing_line(line: str, href: str) -> int | None:
         parsed = parse_size_text(token)
         if parsed is not None:
             return parsed
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGTP])", token, re.IGNORECASE)
-        if match:
-            power = "KMGTP".index(match.group(2).upper()) + 1
-            return int(float(match.group(1)) * (1024 ** power))
     return None
 
 
