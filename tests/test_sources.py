@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import sources
-from config import DOWNLOAD_OPTIONS
-from core import DirectoryEntry, ResolveStats, SourceGroupUnavailable, UserTarget, validate_options
+from core import DEFAULT_TREE_OPTIONS, DirectoryEntry, ResolveStats, SourceGroupUnavailable, UserTarget, validate_options
 from sources import (
     DateTargetUnavailable,
     HttpDirectoryAdapter,
@@ -22,7 +22,7 @@ from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
 
 def _make_options(download_dir: Path, *, cache: bool = True):
-    raw = dict(DOWNLOAD_OPTIONS)
+    raw = dict(DEFAULT_TREE_OPTIONS)
     raw.update(
         {
             "download_dir": str(download_dir),
@@ -169,7 +169,7 @@ class SourceFallbackTests(OfflineTestCase):
             adapter = sources.SpdfSourceAdapter(
                 self.make_options(Path(temp_dir)), ResolveStats(), mock.Mock(spec=logging.Logger)
             )
-            self.assertEqual("https://spdf.gsfc.nasa.gov/pub/data/mms/", adapter.mission_root("mms"))
+            self.assertEqual("https://spdf.gsfc.nasa.gov/pub/data", adapter.root_url)
 
     def test_official_day_directories_are_flattened_into_the_local_month(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -228,7 +228,7 @@ class SourceFallbackTests(OfflineTestCase):
             ]
             with mock.patch.object(
                 adapter,
-                "match_dir",
+                "match_entry",
                 side_effect=[*prefix_entries, SourceUnavailable("timeout")],
             ):
                 with self.assertRaises(SourceUnavailable):
@@ -244,7 +244,7 @@ class SourceFallbackTests(OfflineTestCase):
             ]
             with mock.patch.object(
                 adapter,
-                "match_dir",
+                "match_entry",
                 side_effect=[*prefix_entries, ResolveError("stale directory returned HTTP 404")],
             ):
                 try:
@@ -275,6 +275,17 @@ class ResolverCacheTests(OfflineTestCase):
             self.assertIs(first, second)
             factory.assert_called_once()
 
+    def test_session_reuses_archive_adapter_across_top_level_trees(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            options = _make_options(Path(temp_dir))
+            created = object()
+            with mock.patch.object(sources, "adapter_for", return_value=created) as factory:
+                session = ResolverSession(options, mock.Mock(spec=logging.Logger))
+                first = session.adapter("cdaweb", "ace")
+                second = session.adapter("cdaweb", "omni")
+            self.assertIs(first, second)
+            factory.assert_called_once()
+
     def test_successful_directory_listing_is_cached_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             adapter = self.make_adapter(Path(temp_dir), cache=True)
@@ -297,6 +308,94 @@ class ResolverCacheTests(OfflineTestCase):
                 adapter.list_entries("https://example.invalid/data/")
 
             self.assertEqual(2, fetch.call_count)
+
+
+class ArchiveTreeTests(OfflineTestCase):
+    LISTING = ResolverCacheTests.LISTING
+
+    def make_adapter(self, root: Path, *, cache: bool = True):
+        return sources.CdawebSourceAdapter(
+            _make_options(root, cache=cache), ResolveStats(), mock.Mock(spec=logging.Logger)
+        )
+
+    def test_directory_listing_keeps_arbitrary_file_types(self) -> None:
+        listing = """
+        <a href="data.cdf">data.cdf</a> 32
+        <a href="omni_min198101.asc">omni_min198101.asc</a> 13M
+        <a href="table.nc">table.nc</a> 2.5K
+        <a href="notes.txt">notes.txt</a> 120
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            with mock.patch.object(adapter, "fetch_text", return_value=listing), mock.patch.object(
+                sources.time, "sleep", return_value=None
+            ):
+                entries = adapter.list_entries("https://example.invalid/data/")
+        self.assertEqual(
+            ["data.cdf", "notes.txt", "omni_min198101.asc", "table.nc"],
+            [entry.name for entry in entries],
+        )
+        sizes = {entry.name: entry.size for entry in entries}
+        self.assertEqual(13 * 1024 * 1024, sizes["omni_min198101.asc"])
+
+    def test_tree_resolution_preserves_path_and_filters_monthly_ascii(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            target = UserTarget(
+                ("omni", "high_res_omni", "monthly_1min"),
+                "omni/high_res_omni/monthly_1min",
+                None,
+                None,
+                date(1981, 1, 1),
+                date(1981, 2, 28),
+            )
+            dirs = [
+                DirectoryEntry("omni", "https://example.invalid/omni/", True),
+                DirectoryEntry("high_res_omni", "https://example.invalid/omni/high_res_omni/", True),
+                DirectoryEntry("monthly_1min", "https://example.invalid/omni/high_res_omni/monthly_1min/", True),
+            ]
+            files = [
+                DirectoryEntry("00readme.txt", "https://example.invalid/00readme.txt", False, 100),
+                DirectoryEntry("omni_min198101.asc", "https://example.invalid/omni_min198101.asc", False, 10),
+                DirectoryEntry("omni_min198103.asc", "https://example.invalid/omni_min198103.asc", False, 10),
+            ]
+            with mock.patch.object(adapter, "match_entry", side_effect=dirs), mock.patch.object(
+                adapter, "list_entries", return_value=files
+            ):
+                resolved = adapter.resolve_target(target)
+        self.assertEqual(1, len(resolved))
+        self.assertEqual(
+            Path("omni/high_res_omni/monthly_1min/omni_min198101.asc"),
+            resolved[0].local_rel_path,
+        )
+        self.assertEqual(1, adapter.stats.skipped_time_files)
+        self.assertEqual(1, adapter.stats.skipped_undated_files)
+
+    def test_exact_undated_file_is_downloadable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            target = UserTarget(
+                ("ace", "documents", "notes.txt"),
+                "ace/documents/notes.txt",
+                None,
+                None,
+                date(2024, 1, 1),
+                date(2024, 1, 31),
+            )
+            entries = [
+                DirectoryEntry("ace", "https://example.invalid/ace/", True),
+                DirectoryEntry("documents", "https://example.invalid/ace/documents/", True),
+                DirectoryEntry("notes.txt", "https://example.invalid/ace/documents/notes.txt", False, 50),
+            ]
+            with mock.patch.object(adapter, "match_entry", side_effect=entries):
+                resolved = adapter.resolve_target(target)
+        self.assertEqual(Path("ace/documents/notes.txt"), resolved[0].local_rel_path)
+
+    def test_compact_timestamp_and_day_of_year_are_recognized(self) -> None:
+        compact = sources._file_interval("mms_data_20260101123456_v1.cdf", ())
+        doy = sources._path_interval(("mission", "2024", "060"))
+        self.assertEqual((date(2026, 1, 1), date(2026, 1, 1)), compact)
+        self.assertEqual((date(2024, 2, 29), date(2024, 2, 29)), doy)
 
     def test_failed_directory_listing_is_not_cached(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -327,7 +426,7 @@ class SourceResponseValidationTests(OfflineTestCase):
                 send_response(handler, 200, b'<a href="data.cdf">data.cdf</a> 32', content_type="text/html")
 
         with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
-            raw = dict(DOWNLOAD_OPTIONS)
+            raw = dict(DEFAULT_TREE_OPTIONS)
             raw.update(
                 {
                     "download_dir": temp_dir,

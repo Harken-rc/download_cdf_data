@@ -13,10 +13,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from calendar import monthrange
+from datetime import date, timedelta
 from pathlib import Path
 
 from core import (
-    ALLOWED_FILE_SUFFIXES,
     USER_AGENT,
     AmbiguityError,
     ConfigError,
@@ -56,6 +57,10 @@ def parse_size_from_listing_line(line: str, href: str) -> int | None:
         parsed = parse_size_text(token)
         if parsed is not None:
             return parsed
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGTP])", token, re.IGNORECASE)
+        if match:
+            power = "KMGTP".index(match.group(2).upper()) + 1
+            return int(float(match.group(1)) * (1024 ** power))
     return None
 
 
@@ -142,8 +147,6 @@ class HttpDirectoryAdapter:
             if parsed_name is None:
                 continue
             is_dir = href.endswith("/")
-            if not is_dir and not parsed_name.lower().endswith(ALLOWED_FILE_SUFFIXES):
-                continue
             size = None if is_dir else size_by_href.get(raw_href)
             entries.append(DirectoryEntry(parsed_name, absolute.rstrip("/") + "/" if is_dir else absolute, is_dir, size))
 
@@ -176,7 +179,26 @@ class HttpDirectoryAdapter:
             raise AmbiguityError(
                 f"目标路径存在歧义:\n用户配置路径: {user_path}\n当前远程目录: {url}\n"
                 f"待匹配层级: {key}\n远程匹配到多个候选路径:\n{candidates}\n"
-                "请把 DOWNLOAD_REQUEST['data_tree'] 写得更具体。"
+                "请把 DOWNLOAD_TREE 中的目标路径写得更具体。"
+            )
+        return matches[0]
+
+    def match_entry(self, url: str, key: str, user_path: str) -> DirectoryEntry:
+        entries = self.list_entries(url)
+        matches = [entry for entry in entries if entry.name == key]
+        if not matches:
+            matches = [entry for entry in entries if entry.name.lower() == key.lower()]
+        if not matches:
+            available = ", ".join(entry.name for entry in entries[:20]) or "无子项"
+            raise DirectoryMatchError(
+                f"目标路径匹配不到远程目录或文件:\n用户配置路径: {user_path}\n当前远程目录: {url}\n"
+                f"待匹配层级: {key}\n可用候选: {available}"
+            )
+        if len(matches) > 1:
+            candidates = "\n".join(f"{index}. {entry.url}" for index, entry in enumerate(matches, 1))
+            raise AmbiguityError(
+                f"目标路径存在歧义:\n用户配置路径: {user_path}\n当前远程目录: {url}\n"
+                f"待匹配层级: {key}\n远程匹配到多个候选路径:\n{candidates}"
             )
         return matches[0]
 
@@ -310,12 +332,187 @@ class GenericHttpSourceAdapter(HttpDirectoryAdapter):
         return files
 
 
-class CdawebSourceAdapter(GenericHttpSourceAdapter):
+def _safe_date(year: int, month: int = 1, day: int = 1) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _token_intervals(text: str) -> list[tuple[date, date]]:
+    """Extract conservative calendar intervals from a path component or filename."""
+
+    intervals: list[tuple[date, date]] = []
+    occupied: list[tuple[int, int]] = []
+
+    def free(start: int, end: int) -> bool:
+        return not any(start < right and end > left for left, right in occupied)
+
+    full_date_patterns = (
+        r"(?<!\d)((?:19|20)\d{2})([01]\d)([0-3]\d)(?:T?\d{6}(?:\d{3})?)?(?!\d)",
+        r"(?<!\d)((?:19|20)\d{2})-([01]\d)-([0-3]\d)(?:T\d{2}:?\d{2}:?\d{2})?(?!\d)",
+    )
+    for pattern in full_date_patterns:
+        for match in re.finditer(pattern, text):
+            value = _safe_date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            if value is not None:
+                intervals.append((value, value))
+                occupied.append(match.span())
+
+    for match in re.finditer(r"(?<!\d)((?:19|20)\d{2})(\d{3})(?!\d)", text):
+        if not free(*match.span()):
+            continue
+        year, day_of_year = int(match.group(1)), int(match.group(2))
+        if 1 <= day_of_year <= (366 if monthrange(year, 2)[1] == 29 else 365):
+            value = date(year, 1, 1) + timedelta(days=day_of_year - 1)
+            intervals.append((value, value))
+            occupied.append(match.span())
+
+    for match in re.finditer(r"(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(?!\d)", text):
+        if not free(*match.span()):
+            continue
+        year, month = int(match.group(1)), int(match.group(2))
+        intervals.append((date(year, month, 1), date(year, month, monthrange(year, month)[1])))
+        occupied.append(match.span())
+
+    for match in re.finditer(r"(?<!\d)((?:19|20)\d{2})(?!\d)", text):
+        if not free(*match.span()):
+            continue
+        year = int(match.group(1))
+        intervals.append((date(year, 1, 1), date(year, 12, 31)))
+        occupied.append(match.span())
+    return intervals
+
+
+def _path_interval(parts: tuple[str, ...]) -> tuple[date, date] | None:
+    for index, part in enumerate(parts):
+        if re.fullmatch(r"(?:19|20)\d{2}", part) is None:
+            continue
+        year = int(part)
+        if index + 1 < len(parts) and re.fullmatch(r"\d{3}", parts[index + 1]):
+            day_of_year = int(parts[index + 1])
+            max_day = 366 if monthrange(year, 2)[1] == 29 else 365
+            if 1 <= day_of_year <= max_day:
+                value = date(year, 1, 1) + timedelta(days=day_of_year - 1)
+                return value, value
+        if index + 1 < len(parts) and re.fullmatch(r"0[1-9]|1[0-2]", parts[index + 1]):
+            month = int(parts[index + 1])
+            if index + 2 < len(parts) and re.fullmatch(r"0[1-9]|[12]\d|3[01]", parts[index + 2]):
+                value = _safe_date(year, month, int(parts[index + 2]))
+                if value is not None:
+                    return value, value
+            return date(year, month, 1), date(year, month, monthrange(year, month)[1])
+        return date(year, 1, 1), date(year, 12, 31)
+    intervals: list[tuple[date, date]] = []
+    for part in parts:
+        intervals.extend(_token_intervals(part))
+    if not intervals:
+        return None
+    return min(item[0] for item in intervals), max(item[1] for item in intervals)
+
+
+def _file_interval(file_name: str, rel_parts: tuple[str, ...]) -> tuple[date, date] | None:
+    intervals = _token_intervals(file_name)
+    if intervals:
+        return min(item[0] for item in intervals), max(item[1] for item in intervals)
+    return _path_interval(rel_parts)
+
+
+def _overlaps(interval: tuple[date, date] | None, target: UserTarget) -> bool | None:
+    if target.start_date is None or target.end_date is None:
+        return True
+    if interval is None:
+        return None
+    return interval[0] <= target.end_date and interval[1] >= target.start_date
+
+
+class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
+    """Resolve arbitrary files and directories below a public archive root."""
+
+    root_url = ""
+
+    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
+        current_url = self.root_url.rstrip("/") + "/"
+        rel_parts: list[str] = []
+        final_entry: DirectoryEntry | None = None
+
+        for index, key in enumerate(target.parts):
+            entry = self.match_entry(current_url, key, target.user_path)
+            rel_parts.append(entry.name)
+            final_entry = entry
+            if index < len(target.parts) - 1:
+                if not entry.is_dir:
+                    raise ResolveError(f"目标路径在文件处提前结束: {target.user_path}")
+                current_url = entry.url
+
+        if final_entry is None:
+            raise ResolveError("下载目标不能为空。")
+        if not final_entry.is_dir:
+            return [self._remote_file(final_entry, tuple(rel_parts[:-1]), target, explicit=True)]
+
+        files = self.collect_tree(final_entry.url, tuple(rel_parts), target)
+        if not files:
+            raise DateTargetUnavailable(f"{self.source} 选中目录在请求时间内没有可下载文件: {target.user_path}")
+        return files
+
+    def collect_tree(self, url: str, rel_parts: tuple[str, ...], target: UserTarget) -> list[RemoteFile]:
+        files: list[RemoteFile] = []
+        for entry in self.list_entries(url):
+            if entry.is_dir:
+                child_parts = (*rel_parts, entry.name)
+                overlap = _overlaps(_path_interval(child_parts), target)
+                if overlap is False:
+                    self.stats.skipped_time_files += 1
+                    continue
+                files.extend(self.collect_tree(entry.url, child_parts, target))
+                continue
+
+            interval = _file_interval(entry.name, rel_parts)
+            overlap = _overlaps(interval, target)
+            if overlap is False:
+                self.stats.skipped_time_files += 1
+                continue
+            if overlap is None:
+                self.stats.skipped_undated_files += 1
+                continue
+            files.append(self._remote_file(entry, rel_parts, target, explicit=False, interval=interval))
+        return files
+
+    def _remote_file(
+        self,
+        entry: DirectoryEntry,
+        rel_parts: tuple[str, ...],
+        target: UserTarget,
+        *,
+        explicit: bool,
+        interval: tuple[date, date] | None = None,
+    ) -> RemoteFile:
+        if explicit:
+            interval = _file_interval(entry.name, rel_parts)
+        year = f"{interval[0].year:04d}" if interval is not None else None
+        month = f"{interval[0].month:02d}" if interval is not None else None
+        local_rel_path = Path(*rel_parts) / entry.name
+        return RemoteFile(
+            source=self.source,
+            mission=target.parts[0],
+            spacecraft=None,
+            user_path=target.user_path,
+            resolved_remote_dir=entry.url.rsplit("/", 1)[0] + "/",
+            remote_url=entry.url,
+            local_rel_path=local_rel_path,
+            file_name=entry.name,
+            year=year,
+            month=month,
+            version_text=None,
+            version=None,
+            size=entry.size,
+            logical_key=(*rel_parts, entry.name),
+        )
+
+
+class CdawebSourceAdapter(ArchiveTreeSourceAdapter):
     source = "cdaweb"
     root_url = "https://cdaweb.gsfc.nasa.gov/pub/data"
-
-    def mission_root(self, mission: str) -> str:
-        return f"{self.root_url.rstrip('/')}/{mission}/"
 
 
 class SpdfSourceAdapter(CdawebSourceAdapter):
@@ -496,7 +693,7 @@ class ResolverSession:
         self._adapters: dict[tuple[str, str], object] = {}
 
     def adapter(self, source: str, mission: str):
-        key = (source, mission)
+        key = (source, "archive") if source in {"cdaweb", "spdf"} else (source, mission)
         if key not in self._adapters:
             self._adapters[key] = adapter_for(source, mission, self.options, self.stats, self.logger)
         return self._adapters[key]

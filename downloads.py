@@ -15,11 +15,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from core import (
-    ALLOWED_FILE_SUFFIXES,
     USER_AGENT,
     DownloadResult,
     DownloadRunSummary,
@@ -63,7 +63,7 @@ class LocalFileError(DownloadError):
 
 
 class DownloadSourceUnavailable(DownloadError):
-    """A transient transfer failure requires the whole month to change source."""
+    """A transient transfer failure requires the current tree target to change source."""
 
     def __init__(self, source: str, target: str, message: object) -> None:
         self.source = source
@@ -143,13 +143,25 @@ def validate_data_file(path: Path, *, deep: bool = False) -> bool:
                 else:
                     members = [archive.next()]
             return bool(members and members[0] is not None)
-    except (OSError, EOFError, gzip.BadGzipFile, tarfile.TarError):
+        if lower.endswith(".zip"):
+            with zipfile.ZipFile(path) as archive:
+                if deep:
+                    return archive.testzip() is None and bool(archive.infolist())
+                return bool(archive.infolist())
+        if lower.endswith(".gz"):
+            with gzip.open(path, "rb") as handle:
+                if not handle.read(1):
+                    return False
+                if deep:
+                    _drain(handle)
+            return True
+        return True
+    except (OSError, EOFError, gzip.BadGzipFile, tarfile.TarError, zipfile.BadZipFile):
         return False
-    return False
 
 
 def local_file_from_path(download_dir: Path, path: Path) -> LocalFile | None:
-    if path.name.endswith((".part", ".tmp")) or not path.name.lower().endswith(ALLOWED_FILE_SUFFIXES):
+    if path.name.endswith((".part", ".tmp", ".part.meta")):
         return None
     try:
         rel_path = path.relative_to(download_dir)
@@ -360,10 +372,20 @@ def _prepare_response(
     resume_from: int,
     expected_size: int | None,
     resume_validator: tuple[str, str] | None,
+    file_name: str,
 ) -> tuple[str, int | None, int | None]:
     status = response.getcode()
     content_type = response.headers.get("Content-Type", "").lower()
-    if any(marker in content_type for marker in ERROR_CONTENT_TYPES):
+    lower_name = file_name.lower()
+    expected_document = (
+        ("text/html" in content_type and lower_name.endswith((".html", ".htm")))
+        or ("application/json" in content_type and lower_name.endswith(".json"))
+        or (
+            any(marker in content_type for marker in ("application/xml", "text/xml"))
+            and lower_name.endswith(".xml")
+        )
+    )
+    if any(marker in content_type for marker in ERROR_CONTENT_TYPES) and not expected_document:
         raise PermanentDownloadError(f"服务器返回错误文档 Content-Type={content_type}")
     response_length = _header_length(response.headers, "Content-Length")
 
@@ -553,6 +575,7 @@ def download_from_url(
                     resume_from,
                     expected_size,
                     resume_validator,
+                    task.file_name,
                 )
                 if mode == "wb":
                     # A new validator must never coexist with bytes from an older object.

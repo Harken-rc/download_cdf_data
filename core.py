@@ -143,6 +143,8 @@ class ResolveStats:
     remote_lower_versions_skipped: int = 0
     source_unavailable: int = 0
     skipped_date_targets: int = 0
+    skipped_time_files: int = 0
+    skipped_undated_files: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def add_warning(self, message: str) -> None:
@@ -392,21 +394,6 @@ def validate_options(raw: dict) -> Options:
     )
 
 
-def normalize_spacecraft(value: object, mission: str) -> tuple[str, ...]:
-    values = (value,) if isinstance(value, str) else tuple(value) if isinstance(value, (list, tuple)) else ()
-    if not values:
-        raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 必须是字符串或非空字符串列表。")
-    cleaned = tuple(validate_path_segment(item, "DOWNLOAD_REQUEST['spacecraft']") for item in values)
-    lowered = tuple(item.lower() for item in cleaned)
-    if len(set(lowered)) != len(lowered):
-        raise ConfigError("DOWNLOAD_REQUEST['spacecraft'] 不能包含重复项。")
-    pattern = r"mms[1-4]" if mission == "mms" else r"c[1-4]"
-    invalid = [item for item in cleaned if re.fullmatch(pattern, item.lower()) is None]
-    if invalid:
-        raise ConfigError(f"mission={mission!r} 不支持这些 spacecraft: {invalid}")
-    return cleaned
-
-
 def parse_config_date(value: object, field: str) -> date:
     if not isinstance(value, str):
         raise ConfigError(f"{field} 必须是 'YYYY-MM-DD' 字符串。")
@@ -418,21 +405,12 @@ def parse_config_date(value: object, field: str) -> date:
 
 def parse_time_range(value: object) -> tuple[date, date]:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise ConfigError("DOWNLOAD_REQUEST['time_range'] 必须写成 ('YYYY-MM-DD', 'YYYY-MM-DD')。")
-    start = parse_config_date(value[0], "DOWNLOAD_REQUEST['time_range'][0]")
-    end = parse_config_date(value[1], "DOWNLOAD_REQUEST['time_range'][1]")
+        raise ConfigError("$time_range 必须写成 ('YYYY-MM-DD', 'YYYY-MM-DD')。")
+    start = parse_config_date(value[0], "$time_range[0]")
+    end = parse_config_date(value[1], "$time_range[1]")
     if start > end:
-        raise ConfigError("DOWNLOAD_REQUEST['time_range'] 开始日期不能晚于结束日期。")
+        raise ConfigError("$time_range 开始日期不能晚于结束日期。")
     return start, end
-
-
-def month_targets(start: date, end: date) -> list[tuple[str, str]]:
-    cursor, last = date(start.year, start.month, 1), date(end.year, end.month, 1)
-    months: list[tuple[str, str]] = []
-    while cursor <= last:
-        months.append((f"{cursor.year:04d}", f"{cursor.month:02d}"))
-        cursor = date(cursor.year + 1, 1, 1) if cursor.month == 12 else date(cursor.year, cursor.month + 1, 1)
-    return months
 
 
 def month_bounds(year: str, month: str | None) -> tuple[date, date]:
@@ -445,58 +423,82 @@ def month_bounds(year: str, month: str | None) -> tuple[date, date]:
     return start, end
 
 
-def clipped_target_dates(start: date, end: date, year: str, month: str) -> tuple[date, date]:
-    target_start, target_end = month_bounds(year, month)
-    return max(start, target_start), min(end, target_end)
 
 
-def validate_data_tree(tree: object) -> list[tuple[str, ...]]:
-    if not isinstance(tree, dict) or not tree:
-        raise ConfigError("DOWNLOAD_REQUEST['data_tree'] 必须是非空 dict。")
-    paths: list[tuple[str, ...]] = []
-
-    def walk(node: object, parts: list[str]) -> None:
-        if not isinstance(node, dict):
-            raise ConfigError(f"data_tree 中 {'/'.join(parts) or '<root>'} 的值必须是 dict，叶子节点请写 {{}}。")
-        if not node:
-            if not parts:
-                raise ConfigError("DOWNLOAD_REQUEST['data_tree'] 不能只有空根节点。")
-            paths.append(tuple(parts))
-            return
-        for key, child in node.items():
-            clean = validate_path_segment(key, "DOWNLOAD_REQUEST['data_tree'] key")
-            if is_year_key(clean) or is_month_key(clean) or clean.isdigit():
-                raise ConfigError(f"data_tree 中不再写年份/月: {clean!r}；请使用 time_range。")
-            walk(child, parts + [clean])
-
-    walk(tree, [])
-    return paths
+DEFAULT_TREE_OPTIONS = {
+    "source_priority": ["cdaweb", "spdf"],
+    "max_concurrent": 5,
+    "max_retries": 5,
+    "timeout_seconds": 60,
+    "confirm_before_download": True,
+    "resume": True,
+    "overwrite_lower_version": False,
+    "progress": True,
+    "cache_remote_listing": True,
+}
 
 
-def validate_and_expand_request(request: dict) -> list[UserTarget]:
-    if not isinstance(request, dict):
-        raise ConfigError("DOWNLOAD_REQUEST 必须是 dict。")
-    required = {"mission", "spacecraft", "instrument", "time_range", "data_tree"}
-    missing = sorted(required - set(request))
-    unknown = sorted(set(request) - required)
-    if missing:
-        raise ConfigError(f"DOWNLOAD_REQUEST 缺少字段: {', '.join(missing)}")
-    if unknown:
-        raise ConfigError(f"DOWNLOAD_REQUEST 包含未知字段: {', '.join(unknown)}")
+def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
+    """Validate the single user-facing folder tree and return leaf targets."""
 
-    mission = validate_path_segment(request["mission"], "DOWNLOAD_REQUEST['mission']").lower()
-    if mission not in {"mms", "cluster"}:
-        raise ConfigError("DOWNLOAD_REQUEST['mission'] 当前只支持 'mms' 或 'cluster'。")
-    spacecrafts = normalize_spacecraft(request["spacecraft"], mission)
-    instrument = validate_path_segment(request["instrument"], "DOWNLOAD_REQUEST['instrument']")
-    start, end = parse_time_range(request["time_range"])
-    product_paths = validate_data_tree(request["data_tree"])
+    if not isinstance(raw, dict) or not raw:
+        raise ConfigError("DOWNLOAD_TREE 必须是非空 dict。")
 
+    allowed_controls = {"$download_dir", "$time_range"}
+    unknown_controls: list[str] = []
+
+    raw_dir = raw.get("$download_dir")
+    if not isinstance(raw_dir, (str, Path)) or not str(raw_dir).strip():
+        raise ConfigError("DOWNLOAD_TREE['$download_dir'] 必须是非空路径。")
+
+    options_raw = dict(DEFAULT_TREE_OPTIONS)
+    options_raw["download_dir"] = raw_dir
+    options = validate_options(options_raw)
+
+    root_range = (
+        (None, None)
+        if raw.get("$time_range") is None
+        else parse_time_range(raw["$time_range"])
+    ) if "$time_range" in raw else (None, None)
     targets: list[UserTarget] = []
-    for year, month in month_targets(start, end):
-        target_start, target_end = clipped_target_dates(start, end, year, month)
-        for spacecraft in spacecrafts:
-            for product_path in product_paths:
-                parts = (mission, spacecraft, instrument, *product_path, year, month)
-                targets.append(UserTarget(parts, "/".join(parts), year, month, target_start, target_end))
-    return targets
+
+    def walk(node: object, parts: list[str], inherited_range: tuple[date | None, date | None]) -> None:
+        if not isinstance(node, dict):
+            path = "/".join(parts) or "<root>"
+            raise ConfigError(f"DOWNLOAD_TREE 中 {path} 的值必须是 dict，选中节点请写 {{}}。")
+
+        current_range = inherited_range
+        if "$time_range" in node:
+            current_range = (
+                (None, None)
+                if node["$time_range"] is None
+                else parse_time_range(node["$time_range"])
+            )
+
+        children: list[tuple[str, object]] = []
+        for key, child in node.items():
+            if isinstance(key, str) and key.startswith("$"):
+                if key not in allowed_controls:
+                    unknown_controls.append(key)
+                if key == "$download_dir" and parts:
+                    raise ConfigError("$download_dir 只能写在 DOWNLOAD_TREE 根节点。")
+                continue
+            clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
+            children.append((clean, child))
+
+        if not children:
+            if not parts:
+                raise ConfigError("DOWNLOAD_TREE 必须至少选择一个 CDAWeb 目录或文件。")
+            start, end = current_range
+            path = tuple(parts)
+            targets.append(UserTarget(path, "/".join(path), None, None, start, end))
+            return
+
+        for key, child in children:
+            walk(child, [*parts, key], current_range)
+
+    walk(raw, [], root_range)
+    if unknown_controls:
+        names = ", ".join(sorted(set(unknown_controls)))
+        raise ConfigError(f"DOWNLOAD_TREE 包含未知控制项: {names}")
+    return options, targets

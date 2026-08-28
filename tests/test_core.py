@@ -4,12 +4,13 @@ import copy
 import tempfile
 from pathlib import Path
 
-from config import DOWNLOAD_OPTIONS, DOWNLOAD_REQUEST
+from config import DOWNLOAD_TREE
 from core import (
     ConfigError,
+    DEFAULT_TREE_OPTIONS,
     compare_versions,
     parse_size_text,
-    validate_and_expand_request,
+    validate_download_tree,
     validate_options,
 )
 
@@ -18,7 +19,7 @@ from tests.support import OfflineTestCase
 
 class OptionsValidationTests(OfflineTestCase):
     def valid_options(self, download_dir: Path) -> dict:
-        raw = copy.deepcopy(DOWNLOAD_OPTIONS)
+        raw = copy.deepcopy(DEFAULT_TREE_OPTIONS)
         raw["download_dir"] = str(download_dir)
         raw["source_priority"] = ["cdaweb", "official"]
         raw["max_concurrent"] = 2
@@ -72,63 +73,65 @@ class OptionsValidationTests(OfflineTestCase):
             self.assertEqual(("spdf", "cdaweb", "official"), options.source_priority)
 
 
-class RequestExpansionTests(OfflineTestCase):
-    def test_default_request_expands_month_first(self) -> None:
-        targets = validate_and_expand_request(copy.deepcopy(DOWNLOAD_REQUEST))
-
-        self.assertEqual(123, len(targets))
+class DownloadTreeTests(OfflineTestCase):
+    def test_default_tree_expands_to_folder_leaf_targets(self) -> None:
+        options, targets = validate_download_tree(copy.deepcopy(DOWNLOAD_TREE))
+        self.assertEqual("/Volumes/KIOXIA/data", str(options.download_dir))
+        self.assertEqual(3, len(targets))
         self.assertEqual(
-            [
-                ("mms2", "2022", "12"),
-                ("mms3", "2022", "12"),
-                ("mms4", "2022", "12"),
-                ("mms2", "2023", "01"),
-                ("mms3", "2023", "01"),
-            ],
-            [(target.parts[1], target.year, target.month) for target in targets[:5]],
+            ("mms", "mms2", "fgm", "brst", "l2"),
+            targets[0].parts,
         )
+        self.assertEqual("2026-01-01", str(targets[0].start_date))
 
-    def test_month_is_outer_loop_for_multiple_products(self) -> None:
-        request = {
-            "mission": "mms",
-            "spacecraft": ["mms1", "mms2"],
-            "instrument": "fpi",
-            "time_range": ("2024-01-01", "2024-02-29"),
-            "data_tree": {"brst": {"l2": {"dis-moms": {}, "des-moms": {}}}},
+    def test_tree_supports_paths_without_spacecraft_or_instrument(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "omni": {"high_res_omni": {"monthly_1min": {}}},
+            "aaa_groundbased": {"indices": {}},
         }
-
-        targets = validate_and_expand_request(request)
-        self.assertEqual(["01"] * 4 + ["02"] * 4, [target.month for target in targets])
-
-    def test_duplicate_spacecraft_are_rejected(self) -> None:
-        request = copy.deepcopy(DOWNLOAD_REQUEST)
-        request["spacecraft"] = ["mms1", "mms1"]
-        with self.assertRaises(ConfigError):
-            validate_and_expand_request(request)
-
-    def test_path_components_cannot_escape_download_tree(self) -> None:
-        cases = (
-            ("mission", "../mms"),
-            ("mission", "/absolute"),
-            ("spacecraft", "mms1/../../escape"),
-            ("spacecraft", r"mms1\..\escape"),
-            ("instrument", "."),
-            ("instrument", "fpi/subdir"),
+        _options, targets = validate_download_tree(raw)
+        self.assertEqual(
+            [("omni", "high_res_omni", "monthly_1min"), ("aaa_groundbased", "indices")],
+            [target.parts for target in targets],
         )
-        for field, value in cases:
-            with self.subTest(field=field, value=value):
-                request = copy.deepcopy(DOWNLOAD_REQUEST)
-                request[field] = value
-                with self.assertRaises(ConfigError):
-                    validate_and_expand_request(request)
 
-    def test_data_tree_keys_must_be_safe_single_segments(self) -> None:
+    def test_branch_time_range_overrides_root(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "ace": {"mag": {}},
+            "omni": {
+                "$time_range": ("1981-01-01", "1981-02-28"),
+                "high_res_omni": {"monthly_1min": {}},
+            },
+        }
+        _options, targets = validate_download_tree(raw)
+        self.assertEqual("2024-01-01", str(targets[0].start_date))
+        self.assertEqual("1981-01-01", str(targets[1].start_date))
+
+    def test_branch_can_disable_inherited_time_filter(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "ace": {"$time_range": None, "documents": {}},
+        }
+        _options, targets = validate_download_tree(raw)
+        self.assertIsNone(targets[0].start_date)
+        self.assertIsNone(targets[0].end_date)
+
+    def test_tree_path_components_cannot_escape_download_root(self) -> None:
         for key in ("..", ".", "/absolute", "nested/product", r"nested\product", "C:escape"):
             with self.subTest(key=key):
-                request = copy.deepcopy(DOWNLOAD_REQUEST)
-                request["data_tree"] = {key: {}}
+                raw = {"$download_dir": "/tmp/data", key: {}}
                 with self.assertRaises(ConfigError):
-                    validate_and_expand_request(request)
+                    validate_download_tree(raw)
+
+    def test_unknown_control_key_is_rejected(self) -> None:
+        raw = {"$download_dir": "/tmp/data", "$mystery": True, "ace": {}}
+        with self.assertRaises(ConfigError):
+            validate_download_tree(raw)
 
 
 class ParsingTests(OfflineTestCase):

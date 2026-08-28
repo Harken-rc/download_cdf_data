@@ -8,8 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import downloads
-from config import DOWNLOAD_OPTIONS
-from core import validate_options
+from core import DEFAULT_TREE_OPTIONS, validate_options
 from downloads import (
     DownloadSourceUnavailable,
     DownloadTask,
@@ -31,7 +30,7 @@ CDF_PAYLOAD = b"\xcd\xf3\x00\x01\x00\x00\xff\xff" + (b"\x00" * 24)
 
 class DownloadIntegrityTests(OfflineTestCase):
     def make_options(self, download_dir: Path, *, retries: int = 1, overwrite: bool = True):
-        raw = dict(DOWNLOAD_OPTIONS)
+        raw = dict(DEFAULT_TREE_OPTIONS)
         raw.update(
             {
                 "download_dir": str(download_dir),
@@ -481,6 +480,25 @@ class DownloadIntegrityTests(OfflineTestCase):
                     with self.assertRaises(RuntimeError):
                         self.run_download(task, options, expected_size=None, attempts=1)
                     self.assertFalse(task.local_path.exists())
+
+    def test_arbitrary_nonempty_data_file_is_structurally_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "omni_min198101.asc"
+            path.write_bytes(b"1981 1 1 00 00 1.25\n")
+            self.assertTrue(size_matches(path, path.stat().st_size))
+
+    def test_explicit_html_document_accepts_html_content_type(self) -> None:
+        body = b"<html><body>dataset notes</body></html>"
+
+        def callback(handler):
+            send_response(handler, 200, body, content_type="text/html; charset=utf-8")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, server.url, local_path=root / "ace" / "documents" / "notes.html")
+            self.run_download(task, options, expected_size=len(body), attempts=1)
+            self.assertEqual(body, task.local_path.read_bytes())
 
     def test_download_path_must_remain_below_configured_root(self) -> None:
         def callback(handler):

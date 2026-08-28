@@ -1,106 +1,42 @@
-"""Configuration for main.py.
+"""唯一需要用户修改的下载配置。
 
-这个文件只写配置，不写下载逻辑。通常只需要改下面两个变量：
-- DOWNLOAD_OPTIONS：怎么下载。
-- DOWNLOAD_REQUEST：下载什么。
+普通键严格对应 https://cdaweb.gsfc.nasa.gov/pub/data/ 下的目录或文件；
+嵌套关系就是远程目录树，空字典表示选中并递归下载该节点。
+
+通常只需要修改：
+- $download_dir：本地下载根目录；
+- $time_range：闭区间下载时间；
+- 普通键组成的数据目录树。
 """
 
 from __future__ import annotations
 
 
-DOWNLOAD_OPTIONS = {
-    # 本地下载根目录；程序会在下面保留 mission/spacecraft/instrument/... 层级。
-    # Windows/WSL 示例: "/mnt/g/data"
-    "download_dir": "/Volumes/KIOXIA/data",
+DOWNLOAD_TREE = {
+    "$download_dir": "/Volumes/KIOXIA/data",
+    "$time_range": ("2026-01-01", "2026-04-01"),
 
-    # 每个月的全部卫星共用一个源；任一卫星超时后，全体依次切换到下一源。
-    # 换源状态会延续到后续月份，不再反复等待已失败的源。
-    "source_priority": ["spdf", "cdaweb", "official"],
-
-    # 最高会被限制为 5，避免对公开数据服务器造成过高压力。
-    "max_concurrent": 5,
-    # 单文件最多尝试次数（包含第一次请求）。
-    "max_retries": 5,
-    "timeout_seconds": 60,
-
-    # True 时：打印配置和目标摘要后，再询问是否开始按月读取和下载。
-    "confirm_before_download": True,
-
-    # 使用 .part 文件断点续传；服务器不支持 Range 时会从头重下。
-    "resume": True,
-
-    # 本地已有低版本时，先下载高版本，成功后再清理低版本。
-    "overwrite_lower_version": True,
-
-    "progress": True,
-    "cache_remote_listing": True,
-}
-
-
-# ============================================================
-# 下载目标
-# ============================================================
-# 只保留一个入口，按需修改下面 5 个字段。
-#
-# mission:
-#   例如 "cluster" 或 "mms"。
-#
-# spacecraft:
-#   大多数情况下写一个字符串，例如 "c1" 或 "mms1"。
-#   如确实要一次下载多个卫星，可以写列表，例如 ["mms1", "mms2"]。
-#
-# instrument:
-#   写一次，不要在 data_tree 里重复写。
-#
-# time_range:
-#   闭区间，格式为 ("YYYY-MM-DD", "YYYY-MM-DD")。
-#   程序会按月展开，并按文件名日期过滤首尾月份。
-#   如果结束时间超过远程实际数据范围，程序会下载能找到的部分，超出部分只记录 warning。
-#
-# data_tree:
-#   只写 instrument 后面的产品目录层级。
-#   层级可长可短，叶子节点必须是 {}。
-#   不要把年份、月份写进 data_tree，时间统一写在 time_range。
-DOWNLOAD_REQUEST = {
-    "mission": "mms",
-    "spacecraft": ["mms2", "mms3", "mms4"],
-    "instrument": "fgm",
-    "time_range": ("2026-01-01", "2026-04-01"),
-    "data_tree": {
-        "brst": {
-            "l2": {},
+    "mms": {
+        "mms2": {
+            "fgm": {
+                "brst": {
+                    "l2": {},
+                },
+            },
+        },
+        "mms3": {
+            "fgm": {
+                "brst": {
+                    "l2": {},
+                },
+            },
+        },
+        "mms4": {
+            "fgm": {
+                "brst": {
+                    "l2": {},
+                },
+            },
         },
     },
 }
-
-
-# Cluster 示例：C1-C4，EFW 两个产品，2000-2009。
-#
-# DOWNLOAD_REQUEST = {
-#     "mission": "cluster",
-#     "spacecraft": ["c1", "c2", "c3", "c4"],
-#     "instrument": "efw",
-#     "time_range": ("2000-01-01", "2009-12-31"),
-#     "data_tree": {
-#         "driftvelo_3dvect_spinreso_l3_inertialframe": {},
-#         "efield_3dvect_spinreso_l3_inertialframe": {},
-#     },
-# }
-
-
-# MMS 示例：MMS1，FPI brst l2，两个产品，2016 年 1-2 月。
-#
-# DOWNLOAD_REQUEST = {
-#     "mission": "mms",
-#     "spacecraft": "mms1",
-#     "instrument": "fpi",
-#     "time_range": ("2016-01-01", "2016-02-29"),
-#     "data_tree": {
-#         "brst": {
-#             "l2": {
-#                 "dis-moms": {},
-#                 "des-moms": {},
-#             }
-#         }
-#     },
-# }
