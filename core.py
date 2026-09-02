@@ -304,16 +304,6 @@ def infer_year_month(
     return fallback_year, fallback_month
 
 
-def file_date_from_name(filename: str) -> date | None:
-    match = DATE_RE.search(filename)
-    if not match:
-        return None
-    try:
-        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    except ValueError:
-        return None
-
-
 def target_date_bounds(target: UserTarget) -> tuple[date | None, date | None]:
     start, end = target.start_date, target.end_date
     if target.year is None:
@@ -438,7 +428,7 @@ def month_bounds(year: str, month: str | None) -> tuple[date, date]:
 
 
 DEFAULT_TREE_OPTIONS = {
-    "source_priority": ["cdaweb", "spdf"],
+    "source_priority": ["official", "cdaweb", "spdf"],
     "max_concurrent": 5,
     "max_retries": 5,
     "timeout_seconds": 60,
@@ -456,7 +446,7 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     if not isinstance(raw, dict) or not raw:
         raise ConfigError("DOWNLOAD_TREE 必须是非空 dict。")
 
-    allowed_controls = {"$download_dir", "$time_range", "$file_glob"}
+    allowed_controls = {"$download_dir", "$time_range", "$file_glob", "$source_priority"}
     unknown_controls: list[str] = []
 
     raw_dir = raw.get("$download_dir")
@@ -465,6 +455,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
 
     options_raw = dict(DEFAULT_TREE_OPTIONS)
     options_raw["download_dir"] = raw_dir
+    if "$source_priority" in raw:
+        options_raw["source_priority"] = raw["$source_priority"]
     options = validate_options(options_raw)
 
     root_range = (
@@ -502,6 +494,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     unknown_controls.append(key)
                 if key == "$download_dir" and parts:
                     raise ConfigError("$download_dir 只能写在 DOWNLOAD_TREE 根节点。")
+                if key == "$source_priority" and parts:
+                    raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
                 continue
             clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
             children.append((clean, child))

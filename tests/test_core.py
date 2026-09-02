@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import copy
+import tempfile
+from pathlib import Path
+
+from config import DOWNLOAD_TREE
+from core import (
+    ConfigError,
+    DEFAULT_TREE_OPTIONS,
+    compare_versions,
+    parse_size_text,
+    validate_download_tree,
+    validate_options,
+)
+
+from tests.support import OfflineTestCase
+
+
+class OptionsValidationTests(OfflineTestCase):
+    def valid_options(self, download_dir: Path) -> dict:
+        raw = copy.deepcopy(DEFAULT_TREE_OPTIONS)
+        raw["download_dir"] = str(download_dir)
+        raw["source_priority"] = ["cdaweb", "official"]
+        raw["max_concurrent"] = 2
+        raw["max_retries"] = 2
+        raw["timeout_seconds"] = 2
+        raw["confirm_before_download"] = False
+        raw["resume"] = True
+        raw["overwrite_lower_version"] = True
+        raw["progress"] = False
+        raw["cache_remote_listing"] = True
+        return raw
+
+    def test_boolean_options_require_real_bool_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for field in (
+                "confirm_before_download",
+                "resume",
+                "overwrite_lower_version",
+                "progress",
+                "cache_remote_listing",
+            ):
+                for invalid in (0, 1, "False", "True", None):
+                    with self.subTest(field=field, invalid=invalid):
+                        raw = self.valid_options(Path(temp_dir))
+                        raw[field] = invalid
+                        with self.assertRaises(ConfigError):
+                            validate_options(raw)
+
+    def test_integer_options_reject_coercible_non_integers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for field in ("max_concurrent", "max_retries", "timeout_seconds"):
+                for invalid in (True, 2.0, "2"):
+                    with self.subTest(field=field, invalid=invalid):
+                        raw = self.valid_options(Path(temp_dir))
+                        raw[field] = invalid
+                        with self.assertRaises(ConfigError):
+                            validate_options(raw)
+
+    def test_duplicate_sources_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw = self.valid_options(Path(temp_dir))
+            raw["source_priority"] = ["cdaweb", "cdaweb"]
+            with self.assertRaises(ConfigError):
+                validate_options(raw)
+
+    def test_spdf_is_a_supported_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw = self.valid_options(Path(temp_dir))
+            raw["source_priority"] = ["spdf", "cdaweb", "official"]
+            options = validate_options(raw)
+            self.assertEqual(("spdf", "cdaweb", "official"), options.source_priority)
+
+
+class DownloadTreeTests(OfflineTestCase):
+    def test_default_tree_expands_to_folder_leaf_targets(self) -> None:
+        options, targets = validate_download_tree(copy.deepcopy(DOWNLOAD_TREE))
+        self.assertEqual("/Volumes/KIOXIA/data", str(options.download_dir))
+        self.assertEqual(("official", "cdaweb", "spdf"), options.source_priority)
+        self.assertEqual(4, len(targets))
+        self.assertEqual(
+            ("mms", "mms1", "mec", "srvy", "l2", "epht89q"),
+            targets[0].parts,
+        )
+        self.assertEqual("2022-10-01", str(targets[0].start_date))
+
+    def test_tree_source_priority_can_be_configured_at_root(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$source_priority": ["official", "spdf"],
+            "mms": {"mms1": {"fgm": {"brst": {"l2": {}}}}},
+        }
+        options, _targets = validate_download_tree(raw)
+        self.assertEqual(("official", "spdf"), options.source_priority)
+
+    def test_tree_source_priority_reuses_strict_validation(self) -> None:
+        for invalid in ([], "official", ["official", "official"], ["unknown"]):
+            with self.subTest(invalid=invalid):
+                raw = {"$download_dir": "/tmp/data", "$source_priority": invalid, "mms": {}}
+                with self.assertRaises(ConfigError):
+                    validate_download_tree(raw)
+
+    def test_tree_source_priority_is_root_only(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "mms": {"$source_priority": ["official"], "mms1": {"fgm": {}}},
+        }
+        with self.assertRaises(ConfigError):
+            validate_download_tree(raw)
+
+    def test_tree_supports_paths_without_spacecraft_or_instrument(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "omni": {"high_res_omni": {"monthly_1min": {}}},
+            "aaa_groundbased": {"indices": {}},
+        }
+        _options, targets = validate_download_tree(raw)
+        self.assertEqual(
+            [("omni", "high_res_omni", "monthly_1min"), ("aaa_groundbased", "indices")],
+            [target.parts for target in targets],
+        )
+
+    def test_branch_time_range_overrides_root(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "ace": {"mag": {}},
+            "omni": {
+                "$time_range": ("1981-01-01", "1981-02-28"),
+                "high_res_omni": {"monthly_1min": {}},
+            },
+        }
+        _options, targets = validate_download_tree(raw)
+        self.assertEqual("2024-01-01", str(targets[0].start_date))
+        self.assertEqual("1981-01-01", str(targets[1].start_date))
+
+    def test_branch_can_disable_inherited_time_filter(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "$time_range": ("2024-01-01", "2024-12-31"),
+            "ace": {"$time_range": None, "documents": {}},
+        }
+        _options, targets = validate_download_tree(raw)
+        self.assertIsNone(targets[0].start_date)
+        self.assertIsNone(targets[0].end_date)
+
+    def test_tree_path_components_cannot_escape_download_root(self) -> None:
+        for key in ("..", ".", "/absolute", "nested/product", r"nested\product", "C:escape"):
+            with self.subTest(key=key):
+                raw = {"$download_dir": "/tmp/data", key: {}}
+                with self.assertRaises(ConfigError):
+                    validate_download_tree(raw)
+
+    def test_unknown_control_key_is_rejected(self) -> None:
+        raw = {"$download_dir": "/tmp/data", "$mystery": True, "ace": {}}
+        with self.assertRaises(ConfigError):
+            validate_download_tree(raw)
+
+
+class ParsingTests(OfflineTestCase):
+    def test_size_parser_accepts_only_plain_nonnegative_byte_counts(self) -> None:
+        self.assertEqual(0, parse_size_text("0"))
+        self.assertEqual(12345, parse_size_text(" 12345 "))
+        for invalid in ("1K", "1.0", "-1", "1,024", "", "12 bytes"):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(parse_size_text(invalid))
+
+    def test_version_comparison_pads_missing_components_with_zero(self) -> None:
+        self.assertEqual(0, compare_versions((1,), (1, 0, 0)))
+        self.assertEqual(1, compare_versions((1, 2), (1, 1, 99)))
+        self.assertEqual(-1, compare_versions((2, 0, 9), (2, 1)))

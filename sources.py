@@ -6,6 +6,7 @@ import csv
 import fnmatch
 import html
 import io
+import json
 import logging
 import random
 import re
@@ -32,9 +33,7 @@ from core import (
     SourceUnavailable,
     SourceGroupUnavailable,
     UserTarget,
-    file_date_from_name,
     infer_year_month,
-    is_month_key,
     logical_base_name,
     normalize_key,
     parse_size_text,
@@ -198,136 +197,6 @@ class HttpDirectoryAdapter:
                 f"待匹配层级: {key}\n远程匹配到多个候选路径:\n{candidates}"
             )
         return matches[0]
-
-
-class GenericHttpSourceAdapter(HttpDirectoryAdapter):
-    root_url = ""
-
-    def target_path_parts(self, target: UserTarget) -> tuple[str, ...]:
-        return target.parts[1:]
-
-    def mission_root(self, mission: str) -> str:
-        raise NotImplementedError
-
-    def local_rel_parts(self, mission: str, rel_parts: tuple[str, ...]) -> tuple[str, ...]:
-        return (mission, *rel_parts)
-
-    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
-        mission = target.parts[0].lower()
-        prefix_parts, year, month = split_target_date(self.target_path_parts(target))
-        current_url = self.mission_root(mission)
-        rel_parts: list[str] = []
-
-        for key in prefix_parts:
-            matched = self.match_dir(current_url, key, target.user_path)
-            rel_parts.append(matched.name)
-            current_url = matched.url
-
-        if year is None:
-            files = self.collect_files_recursive(current_url, mission, tuple(rel_parts), target, None, None)
-            if not files:
-                raise ResolveError(f"{self.source} 没有找到可下载文件: {target.user_path}")
-            return files
-
-        try:
-            year_entry = self.match_dir(current_url, year, target.user_path)
-        except AmbiguityError:
-            raise
-        except SourceUnavailable:
-            raise
-        except DirectoryMatchError as exc:
-            raise DateTargetUnavailable(f"{self.source} 没有请求年份 {year} 的远程目录: {target.user_path}") from exc
-        rel_parts.append(year_entry.name)
-        year_url = year_entry.url
-
-        if month is not None:
-            dirs = self.list_dirs(year_url)
-            month_dirs = [entry for entry in dirs if entry.name == month]
-            if month_dirs:
-                entry = month_dirs[0]
-                files = self.collect_files_recursive(entry.url, mission, (*rel_parts, entry.name), target, year, month)
-                if not files:
-                    raise DateTargetUnavailable(f"{self.source} 请求月份没有可下载文件: {target.user_path}")
-                return files
-
-            direct_files = self.list_files(year_url)
-            if direct_files:
-                message = f"远程目录没有月份层级，改用文件名日期过滤: {target.user_path}"
-                self.stats.add_warning(message)
-                self.logger.warning(message)
-                files = self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
-                if not files:
-                    raise DateTargetUnavailable(f"{self.source} 请求月份没有匹配到文件日期: {target.user_path}")
-                return files
-
-            available = ", ".join(entry.name for entry in dirs[:20]) or "无子目录"
-            raise DateTargetUnavailable(
-                f"远程月份目录不存在:\n用户配置路径: {target.user_path}\n年份目录: {year_url}\n"
-                f"待匹配月份: {month}\n可用候选: {available}"
-            )
-
-        dirs = self.list_dirs(year_url)
-        month_dirs = [entry for entry in dirs if is_month_key(entry.name)]
-        if month_dirs:
-            files: list[RemoteFile] = []
-            for entry in month_dirs:
-                files.extend(self.collect_files_recursive(entry.url, mission, (*rel_parts, entry.name), target, year, entry.name))
-            if not files:
-                raise DateTargetUnavailable(f"{self.source} 请求年份没有可下载文件: {target.user_path}")
-            return files
-        files = self.collect_files_recursive(year_url, mission, tuple(rel_parts), target, year, None)
-        if not files:
-            raise DateTargetUnavailable(f"{self.source} 请求年份没有可下载文件: {target.user_path}")
-        return files
-
-    def collect_files_recursive(
-        self,
-        url: str,
-        mission: str,
-        rel_parts: tuple[str, ...],
-        target: UserTarget,
-        fallback_year: str | None,
-        fallback_month: str | None,
-    ) -> list[RemoteFile]:
-        files: list[RemoteFile] = []
-        local_rel_parts = self.local_rel_parts(mission, target.parts[1:])
-        for entry in self.list_entries(url):
-            if entry.is_dir:
-                files.extend(self.collect_files_recursive(entry.url, mission, (*rel_parts, entry.name), target, fallback_year, fallback_month))
-                continue
-
-            file_day = file_date_from_name(entry.name)
-            if target.start_date is not None and target.end_date is not None:
-                if file_day is not None and not (target.start_date <= file_day <= target.end_date):
-                    continue
-                if file_day is None and target.month is not None and fallback_month is None:
-                    self.logger.warning("ignored undated file in year-only directory target=%s file=%s", target.user_path, entry.name)
-                    continue
-
-            year, month = infer_year_month(entry.name, rel_parts, fallback_year, fallback_month)
-            version_text, version = parse_version(entry.name)
-            logical_key = (*local_rel_parts, logical_base_name(entry.name))
-            spacecraft = next((part for part in target.parts if re.fullmatch(r"(?:mms|c)\d+", part.lower())), None)
-            files.append(
-                RemoteFile(
-                    source=self.source,
-                    mission=mission,
-                    spacecraft=spacecraft,
-                    user_path=target.user_path,
-                    resolved_remote_dir=url,
-                    remote_url=entry.url,
-                    local_rel_path=Path(*local_rel_parts) / entry.name,
-                    file_name=entry.name,
-                    year=year,
-                    month=month,
-                    version_text=version_text,
-                    version=version,
-                    size=entry.size,
-                    logical_key=logical_key,
-                )
-            )
-        return files
-
 
 def _safe_date(year: int, month: int = 1, day: int = 1) -> date | None:
     try:
@@ -524,14 +393,171 @@ class SpdfSourceAdapter(CdawebSourceAdapter):
     root_url = "https://spdf.gsfc.nasa.gov/pub/data"
 
 
-class MmsOfficialSourceAdapter(GenericHttpSourceAdapter):
+class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
     source = "official"
     root_url = "https://lasp.colorado.edu/mms/sdc/public/data"
+    file_names_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_names/science"
+    file_info_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_info/science"
 
-    def mission_root(self, mission: str) -> str:
-        if mission != "mms":
-            raise SourceUnavailable("MMS official 适配器只支持 mms。")
-        return f"{self.root_url.rstrip('/')}/"
+    def _query_parts(self, target: UserTarget) -> tuple[dict[str, str], tuple[str, ...]]:
+        if not target.parts or target.parts[0].lower() != "mms":
+            raise SourceUnavailable("MMS SDC (LASP) 适配器只支持 mms。")
+
+        product_parts, year, month = split_target_date(target.parts[1:])
+        if len(product_parts) not in {4, 5}:
+            raise ResolveError(
+                "MMS SDC science 路径必须是 "
+                "mms/<spacecraft>/<instrument>/<mode>/<level>[/<descriptor>]: "
+                f"{target.user_path}"
+            )
+        spacecraft, instrument, data_rate_mode, data_level, *descriptor = product_parts
+        if re.fullmatch(r"mms[1-4]", spacecraft.lower()) is None:
+            raise ResolveError(f"MMS SDC spacecraft 必须是 mms1-mms4: {target.user_path}")
+
+        start, end = target.start_date, target.end_date
+        if year is not None:
+            range_start = date(int(year), int(month), 1) if month is not None else date(int(year), 1, 1)
+            if month is None:
+                range_end = date(int(year), 12, 31)
+            else:
+                range_end = date(int(year), int(month), monthrange(int(year), int(month))[1])
+            start = max(start, range_start) if start is not None else range_start
+            end = min(end, range_end) if end is not None else range_end
+        if (start is None) != (end is None):
+            raise ResolveError(f"MMS SDC 查询必须同时提供开始和结束日期: {target.user_path}")
+        if start is not None and end is not None and start > end:
+            raise DateTargetUnavailable(f"MMS SDC 路径日期与 $time_range 没有交集: {target.user_path}")
+
+        params = {
+            "sc_id": spacecraft.lower(),
+            "instrument_id": instrument.lower(),
+            "data_rate_mode": data_rate_mode.lower(),
+            "data_level": data_level.lower(),
+        }
+        if descriptor:
+            params["descriptor"] = descriptor[0].lower()
+        if start is not None and end is not None:
+            params["start_date"] = start.isoformat()
+            params["end_date"] = (end + timedelta(days=1)).isoformat()
+        return params, product_parts
+
+    def query_url(self, endpoint: str, target: UserTarget) -> str:
+        params, _parts = self._query_parts(target)
+        return f"{endpoint}?{urllib.parse.urlencode(params)}"
+
+    def _fetch_api_text(self, url: str) -> str:
+        for attempt in range(1, self.options.max_retries + 1):
+            try:
+                with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    if any(marker in content_type for marker in ("application/xml", "text/xml")):
+                        raise SourceUnavailable(
+                            f"MMS SDC API 返回错误文档 Content-Type={content_type}: {url}"
+                        )
+                    return response.read().decode("utf-8", errors="strict")
+            except urllib.error.HTTPError as exc:
+                if exc.code in {408, 425, 429} or 500 <= exc.code < 600:
+                    error = SourceUnavailable(f"MMS SDC API 暂时不可用 HTTP {exc.code}: {url}")
+                else:
+                    raise ResolveError(f"MMS SDC API 请求被拒绝 HTTP {exc.code}: {url}") from exc
+            except SourceUnavailable as exc:
+                error = exc
+            except (UnicodeError, urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+                error = SourceUnavailable(f"MMS SDC API 读取失败: {url}: {exc}")
+
+            self.logger.warning(
+                "MMS SDC API read failed attempt=%s/%s url=%s error=%s",
+                attempt,
+                self.options.max_retries,
+                url,
+                error,
+            )
+            if attempt >= self.options.max_retries:
+                raise error
+            time.sleep(min(2 ** (attempt - 1), 10) + random.uniform(0.0, 0.5))
+        raise SourceUnavailable(f"MMS SDC API 超过最大尝试次数: {url}")
+
+    @staticmethod
+    def _archive_parts(api_path: str, target: UserTarget) -> tuple[str, ...]:
+        parts = tuple(urllib.parse.unquote(part) for part in api_path.strip().strip("/").split("/") if part)
+        if parts[:2] == ("mms", "data"):
+            parts = parts[2:]
+        elif parts[:1] == ("data",):
+            parts = parts[1:]
+        if len(parts) < 2 or re.fullmatch(r"mms[1-4]", parts[0].lower()) is None:
+            raise SourceUnavailable(f"MMS SDC file_names 返回了无法映射的路径: {api_path!r}")
+        for part in parts:
+            try:
+                validate_path_segment(part, "MMS SDC API 路径项")
+            except ConfigError as exc:
+                raise SourceUnavailable(f"MMS SDC file_names 返回了不安全路径: {api_path!r}") from exc
+        if parts[0].lower() != target.parts[1].lower():
+            raise SourceUnavailable(f"MMS SDC file_names 返回了错误 spacecraft 路径: {api_path!r}")
+        return parts
+
+    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
+        params, product_parts = self._query_parts(target)
+        query = urllib.parse.urlencode(params)
+        names_text = self._fetch_api_text(f"{self.file_names_api}?{query}")
+        info_text = self._fetch_api_text(f"{self.file_info_api}?{query}")
+        try:
+            payload = json.loads(info_text)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise SourceUnavailable("MMS SDC file_info 返回了无效 JSON。") from exc
+        records = payload.get("files") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            raise SourceUnavailable("MMS SDC file_info JSON 缺少 files 列表。")
+
+        sizes: dict[str, int | None] = {}
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("file_name"), str):
+                raise SourceUnavailable("MMS SDC file_info 返回了无效文件记录。")
+            raw_size = record.get("file_size")
+            sizes[record["file_name"]] = raw_size if type(raw_size) is int and raw_size >= 0 else None
+
+        files: list[RemoteFile] = []
+        for api_path in (item.strip() for item in names_text.split(",")):
+            if not api_path:
+                continue
+            archive_parts = self._archive_parts(api_path, target)
+            file_name = archive_parts[-1]
+            if target.file_glob is not None and not fnmatch.fnmatchcase(file_name, target.file_glob):
+                continue
+            expected_prefix = tuple(part.lower() for part in product_parts)
+            if tuple(part.lower() for part in archive_parts[: len(expected_prefix)]) != expected_prefix:
+                raise SourceUnavailable(f"MMS SDC 返回了目标产品之外的路径: {api_path!r}")
+            file_interval = _file_interval(file_name, archive_parts[:-1])
+            file_day = file_interval[0] if file_interval is not None else None
+            if target.start_date is not None and target.end_date is not None:
+                if file_day is None or not (target.start_date <= file_day <= target.end_date):
+                    continue
+
+            local_rel_path = Path("mms", *archive_parts)
+            version_text, version = parse_version(file_name)
+            year, month = infer_year_month(file_name, archive_parts[:-1], None, None)
+            encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in archive_parts)
+            remote_url = f"{self.root_url.rstrip('/')}/{encoded_path}"
+            files.append(
+                RemoteFile(
+                    source=self.source,
+                    mission="mms",
+                    spacecraft=archive_parts[0],
+                    user_path=target.user_path,
+                    resolved_remote_dir=remote_url.rsplit("/", 1)[0] + "/",
+                    remote_url=remote_url,
+                    local_rel_path=local_rel_path,
+                    file_name=file_name,
+                    year=year,
+                    month=month,
+                    version_text=version_text,
+                    version=version,
+                    size=sizes.get(file_name),
+                    logical_key=(*local_rel_path.parts[:-1], logical_base_name(file_name)),
+                )
+            )
+        if not files:
+            raise DateTargetUnavailable(f"MMS SDC 请求时间没有可下载文件: {target.user_path}")
+        return files
 
 
 CSA_PRODUCT_MAP = {
@@ -708,8 +734,12 @@ def _short_message(message: object, limit: int = 180) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _source_label(source: str) -> str:
-    return {"spdf": "SPDF", "cdaweb": "CDAWeb"}.get(source, source)
+def _source_label(source: str, mission: str | None = None) -> str:
+    if source == "official" and mission == "mms":
+        return "MMS SDC (LASP)"
+    if source == "official" and mission == "cluster":
+        return "ESA CSA"
+    return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
 
 
 def resolve_targets(
@@ -731,7 +761,7 @@ def resolve_targets(
         prefix = f"[读取 {display_index}/{total_targets}] {target.user_path}"
         mission = target.parts[0].lower()
         if console is not None and options.progress:
-            console.print(f"{prefix}  尝试 {_source_label(source)}...")
+            console.print(f"{prefix}  尝试 {_source_label(source, mission)}...")
         try:
             adapter = resolver.adapter(source, mission)
             files = select_latest_remote(adapter.resolve_target(target), resolver.stats)
@@ -742,13 +772,13 @@ def resolve_targets(
             resolver.stats.add_warning(str(exc))
             logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  {_source_label(source)} 无该时间数据，跳过")
+                console.print(f"{prefix}  {_source_label(source, mission)} 无该时间数据，跳过")
             continue
         except SourceUnavailable as exc:
             resolver.stats.source_unavailable += 1
             logger.warning("source unavailable for group target=%s source=%s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  {_source_label(source)} 读取失败: {_short_message(exc)}")
+                console.print(f"{prefix}  {_source_label(source, mission)} 读取失败: {_short_message(exc)}")
             raise SourceGroupUnavailable(source, target.user_path, exc) from exc
         except ResolveError:
             raise
@@ -760,7 +790,7 @@ def resolve_targets(
             logger.warning(message)
             continue
         if console is not None and options.progress:
-            console.print(f"{prefix}  {_source_label(source)} 解析到 {len(files)} 个远程文件")
+            console.print(f"{prefix}  {_source_label(source, mission)} 解析到 {len(files)} 个远程文件")
         resolved.extend(files)
 
     resolver.stats.remote_files += len(resolved)

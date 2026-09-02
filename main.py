@@ -55,14 +55,27 @@ def setup_logger() -> tuple[logging.Logger, Path]:
     return logger, log_path
 
 
-def source_label(source: str) -> str:
-    return {"spdf": "SPDF", "cdaweb": "CDAWeb"}.get(source, source)
+def source_label(source: str, mission: str | None = None) -> str:
+    if source == "official" and mission == "mms":
+        return "MMS SDC (LASP)"
+    if source == "official" and mission == "cluster":
+        return "ESA CSA"
+    return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
+
+
+def target_source_priority(target: UserTarget, options: Options) -> tuple[str, ...]:
+    mission = target.parts[0].lower()
+    if mission in {"mms", "cluster"}:
+        return options.source_priority
+    return tuple(source for source in options.source_priority if source != "official")
 
 
 def print_config_summary(options: Options, targets: list[UserTarget], console: Console) -> None:
     console.print("下载配置:")
     console.print(f"  下载目录: {options.download_dir}")
-    console.print(f"  数据源: {' -> '.join(source_label(item) for item in options.source_priority)}")
+    missions = {target.parts[0].lower() for target in targets}
+    mission = next(iter(missions)) if len(missions) == 1 else None
+    console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
     ranges = list(dict.fromkeys((item.start_date, item.end_date) for item in targets))
     if len(ranges) == 1:
@@ -105,7 +118,7 @@ def print_target_plan(
     console.print(
         f"[计划 {index}/{total}] {target.user_path}: 远程 {plan.total_remote_files}，"
         f"下载 {plan.need_download}，跳过 {skipped_plan_count(plan)}，预计 {size_text}，"
-        f"时间外 {skipped_time}，日期未知 {skipped_undated}，来源 {source_label(source)}"
+        f"时间外 {skipped_time}，日期未知 {skipped_undated}，来源 {source_label(source, target.parts[0].lower())}"
     )
 
 
@@ -153,14 +166,17 @@ def run_targets(
         "skipped_time": 0,
         "skipped_undated": 0,
     }
-    active_source_index = 0
     source_switches = 0
 
     for target_index, target in enumerate(targets, 1):
+        target_sources = target_source_priority(target, options)
+        if not target_sources:
+            raise ResolveError(f"{target.user_path} 没有适用的数据源；Official 只支持 MMS 和 Cluster。")
+        active_source_index = 0
         source_errors: list[str] = []
         completed = False
-        while active_source_index < len(options.source_priority):
-            source = options.source_priority[active_source_index]
+        while active_source_index < len(target_sources):
+            source = target_sources[active_source_index]
             time_before = session.stats.skipped_time_files
             undated_before = session.stats.skipped_undated_files
             date_targets_before = session.stats.skipped_date_targets
@@ -184,10 +200,10 @@ def run_targets(
                 source_errors.append(str(exc))
                 active_source_index += 1
                 source_switches += 1
-                if active_source_index < len(options.source_priority):
+                if active_source_index < len(target_sources):
                     console.print(
-                        f"[{target.user_path}] {source_label(source)} 不可用，"
-                        f"切换到 {source_label(options.source_priority[active_source_index])}"
+                        f"[{target.user_path}] {source_label(source, target.parts[0].lower())} 不可用，"
+                        f"切换到 {source_label(target_sources[active_source_index], target.parts[0].lower())}"
                     )
                 continue
 
@@ -225,10 +241,10 @@ def run_targets(
                     source_errors.append(str(exc))
                     active_source_index += 1
                     source_switches += 1
-                    if active_source_index < len(options.source_priority):
+                    if active_source_index < len(target_sources):
                         console.print(
-                            f"[{target.user_path}] {source_label(source)} 下载失败，"
-                            f"切换到 {source_label(options.source_priority[active_source_index])}"
+                            f"[{target.user_path}] {source_label(source, target.parts[0].lower())} 下载失败，"
+                            f"切换到 {source_label(target_sources[active_source_index], target.parts[0].lower())}"
                         )
                     continue
                 overall.add(summary)

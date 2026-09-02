@@ -1,12 +1,12 @@
-# CDAWeb 公共归档树形下载器
+# 公共科学数据树形下载器
 
-这个程序用于读取并下载 [`https://cdaweb.gsfc.nasa.gov/pub/data/`](https://cdaweb.gsfc.nasa.gov/pub/data/) 下的公开文件。它不再限定 MMS 或 Cluster，也不假定远程目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
+这个程序用于读取和下载公开科学数据。通用任务使用 CDAWeb/SPDF 归档树；MMS 任务优先通过 LASP MMS SDC REST API 精确发现文件，再从 LASP `public/data` 逐个下载 CDF。它不假定通用归档目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
 
 程序只依赖 Python 标准库，支持：
 
 - 任意 CDAWeb 目录层级和文件类型；
 - 单一树形配置；
-- CDAWeb 主站与 SPDF 永久归档主机切换；
+- MMS SDC (LASP)、CDAWeb 与 SPDF 数据源回退；
 - 日期目录和常见日期文件名过滤；
 - 远程目录缓存、有限并发和重试；
 - 带远程校验标识的安全断点续传；
@@ -52,6 +52,7 @@ python main.py --yes
 DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
     "$time_range": ("2026-01-01", "2026-04-01"),
+    "$source_priority": ["official", "cdaweb", "spdf"],
 
     "mms": {
         "mms2": {
@@ -69,10 +70,13 @@ DOWNLOAD_TREE = {
 
 - `$download_dir` 是本地下载根目录。
 - `$time_range` 是包含首尾日期的闭区间。
+- `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
 - 本地完整保留 CDAWeb 相对路径，不重新组织目录。
+
+`official` 会按 mission 路由：MMS 使用 MMS SDC (LASP)，Cluster 使用 ESA CSA，其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始，不会误用 MMS 适配器。`$source_priority` 只能写在根节点。
 
 上例文件会保存为：
 
@@ -162,6 +166,20 @@ DOWNLOAD_TREE = {
 
 ## 时间过滤语义
 
+MMS official discovery 会在发送请求前把路径和 `$time_range` 转为 API 参数。配置中的结束日期是闭区间，而 MMS SDC 的 `end_date` 不包含当天 00:00 UTC，因此程序会向 API 传入“配置结束日期 + 1 天”。例如 `2020-08-01` 至 `2020-08-31` 会查询：
+
+```text
+sc_id=mms1&instrument_id=edp&data_rate_mode=brst&data_level=l2&descriptor=dce&start_date=2020-08-01&end_date=2020-09-01
+```
+
+MMS discovery 使用：
+
+- `file_names/science` 获取准确的归档相对路径；
+- `file_info/science` 获取文件大小等元数据；
+- `public/data/<归档相对路径>` 作为单文件下载 URL。
+
+程序不使用多文件 `download/science` ZIP，因此一个 CDF 仍对应一个 `RemoteFile` 和一个下载任务，也不会遍历请求时间以外的 MMS 年/月目录。
+
 程序从远程路径和文件名识别以下常见形式：
 
 - `YYYY/MM/DD`；
@@ -198,7 +216,7 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 - 续传元数据保存在 `<filename>.part.meta`。
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。
 - 校验标识变化、Range 无效或服务器不支持续传时会从头下载，不会把不同远程对象拼接到一起。
-- 默认先读取 CDAWeb；遇到暂时性网络故障后切换到 SPDF 对应的同一归档路径，并在后续树分支继续使用可用源。
+- 每个目标都重新从自己的首选源开始。某个目标的临时故障只会让该目标依次回退，不会让后续目标永久跳过 MMS SDC (LASP)。
 
 ## 路径安全
 
@@ -211,3 +229,24 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试使用本机临时目录和 loopback HTTP 服务，不访问公开数据主机。
+
+## MMS SDC 人工 smoke test
+
+自动测试不访问公网。需要人工检查 LASP 时，可临时把 `config.py` 缩小为一天（burst 数据较多时还可缩短为实际有数据的一天）：
+
+```python
+DOWNLOAD_TREE = {
+    "$download_dir": "/tmp/mms-smoke",
+    "$time_range": ("2020-08-01", "2020-08-01"),
+    "$source_priority": ["official"],
+    "mms": {"mms1": {"fgm": {"brst": {"l2": {}}}}},
+}
+```
+
+然后只生成计划：
+
+```bash
+python3 main.py --dry-run
+```
+
+日志应显示 `尝试 MMS SDC (LASP)...` 并快速生成逐文件计划；`--dry-run` 不下载数据。
