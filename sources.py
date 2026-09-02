@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import fnmatch
 import html
 import io
 import logging
@@ -444,6 +445,10 @@ class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
         if final_entry is None:
             raise ResolveError("下载目标不能为空。")
         if not final_entry.is_dir:
+            if target.file_glob is not None and not fnmatch.fnmatchcase(final_entry.name, target.file_glob):
+                raise DateTargetUnavailable(
+                    f"明确文件不匹配 $file_glob={target.file_glob!r}: {target.user_path}"
+                )
             return [self._remote_file(final_entry, tuple(rel_parts[:-1]), target, explicit=True)]
 
         files = self.collect_tree(final_entry.url, tuple(rel_parts), target)
@@ -461,6 +466,9 @@ class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
                     self.stats.skipped_time_files += 1
                     continue
                 files.extend(self.collect_tree(entry.url, child_parts, target))
+                continue
+
+            if target.file_glob is not None and not fnmatch.fnmatchcase(entry.name, target.file_glob):
                 continue
 
             interval = _file_interval(entry.name, rel_parts)

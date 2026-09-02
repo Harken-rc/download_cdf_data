@@ -14,12 +14,12 @@ from __future__ import annotations
 
 DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
-    "$time_range": ("2026-01-01", "2026-04-01"),
+    "$time_range": ("2022-10-01", "2026-08-01"),
 
-    "omni": {
-            "omni_cdaweb": {
-                "hro2_1min": {
-                },
-            },
-        }
+    "mms": {
+        "mms1": {"mec":{"srvy": {"l2":{"epht89q":{}}}}},
+        "mms2": {"mec":{"srvy": {"l2":{"epht89q":{}}}}},
+        "mms3": {"mec":{"srvy": {"l2":{"epht89q":{}}}}},
+        "mms4": {"mec":{"srvy": {"l2":{"epht89q":{}}}}},
+        }   
     }

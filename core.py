@@ -74,6 +74,7 @@ class UserTarget:
     month: str | None
     start_date: date | None = None
     end_date: date | None = None
+    file_glob: str | None = None
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,17 @@ def parse_time_range(value: object) -> tuple[date, date]:
     return start, end
 
 
+def parse_file_glob(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("$file_glob 必须是非空字符串，或写 None 关闭文件名过滤。")
+    clean = value.strip()
+    if "/" in clean or "\\" in clean or "\x00" in clean or any(ord(char) < 32 for char in clean):
+        raise ConfigError("$file_glob 只能匹配单个文件名，不能包含路径分隔符或控制字符。")
+    return clean
+
+
 def month_bounds(year: str, month: str | None) -> tuple[date, date]:
     year_int = int(year)
     if month is None:
@@ -444,7 +456,7 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     if not isinstance(raw, dict) or not raw:
         raise ConfigError("DOWNLOAD_TREE 必须是非空 dict。")
 
-    allowed_controls = {"$download_dir", "$time_range"}
+    allowed_controls = {"$download_dir", "$time_range", "$file_glob"}
     unknown_controls: list[str] = []
 
     raw_dir = raw.get("$download_dir")
@@ -462,7 +474,12 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     ) if "$time_range" in raw else (None, None)
     targets: list[UserTarget] = []
 
-    def walk(node: object, parts: list[str], inherited_range: tuple[date | None, date | None]) -> None:
+    def walk(
+        node: object,
+        parts: list[str],
+        inherited_range: tuple[date | None, date | None],
+        inherited_file_glob: str | None,
+    ) -> None:
         if not isinstance(node, dict):
             path = "/".join(parts) or "<root>"
             raise ConfigError(f"DOWNLOAD_TREE 中 {path} 的值必须是 dict，选中节点请写 {{}}。")
@@ -474,6 +491,9 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                 if node["$time_range"] is None
                 else parse_time_range(node["$time_range"])
             )
+        current_file_glob = inherited_file_glob
+        if "$file_glob" in node:
+            current_file_glob = parse_file_glob(node["$file_glob"])
 
         children: list[tuple[str, object]] = []
         for key, child in node.items():
@@ -491,13 +511,13 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                 raise ConfigError("DOWNLOAD_TREE 必须至少选择一个 CDAWeb 目录或文件。")
             start, end = current_range
             path = tuple(parts)
-            targets.append(UserTarget(path, "/".join(path), None, None, start, end))
+            targets.append(UserTarget(path, "/".join(path), None, None, start, end, current_file_glob))
             return
 
         for key, child in children:
-            walk(child, [*parts, key], current_range)
+            walk(child, [*parts, key], current_range, current_file_glob)
 
-    walk(raw, [], root_range)
+    walk(raw, [], root_range, None)
     if unknown_controls:
         names = ", ".join(sorted(set(unknown_controls)))
         raise ConfigError(f"DOWNLOAD_TREE 包含未知控制项: {names}")
