@@ -795,6 +795,7 @@ def _download_mms_sdc_with_curl(
     expected_size: int | None,
     source: str,
     options: Options,
+    console,
     logger: logging.Logger,
     max_attempts: int,
     cancel_event: threading.Event | None,
@@ -807,7 +808,16 @@ def _download_mms_sdc_with_curl(
     header_path = _curl_header_path(part_path)
     controlled_restart_used = False
 
-    while True:
+    def restart_partial(reason: object) -> TransientDownloadError:
+        nonlocal controlled_restart_used
+        _unlink_part(part_path)
+        error = TransientDownloadError(f"{reason}，已清理 .part")
+        if controlled_restart_used:
+            raise error
+        controlled_restart_used = True
+        return error
+
+    for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
             raise KeyboardInterrupt
         resume_validator: tuple[str, str] | None = None
@@ -839,9 +849,9 @@ def _download_mms_sdc_with_curl(
             resume_validator = None
 
         _remove_path(header_path, "curl 临时响应头")
-        curl_retry_count = max(0, max_attempts - 1 - int(controlled_restart_used))
         args = [
             curl_path,
+            "--disable",
             "--location",
             "--fail",
             "--continue-at",
@@ -849,7 +859,7 @@ def _download_mms_sdc_with_curl(
             "--connect-timeout",
             str(options.timeout_seconds),
             "--retry",
-            str(curl_retry_count),
+            "0",
             "--speed-limit",
             "20480",
             "--speed-time",
@@ -910,6 +920,8 @@ def _download_mms_sdc_with_curl(
                 _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
             raise KeyboardInterrupt
 
+        error: TransientDownloadError | None = None
+        retry_after = headers.get("retry-after") if headers is not None else None
         restart_reason: str | None = None
         if resume_from and status == 416:
             restart_reason = "HTTP 416，断点无效"
@@ -925,61 +937,62 @@ def _download_mms_sdc_with_curl(
             restart_reason = str(resume_validation_error)
 
         if restart_reason is not None:
-            _unlink_part(part_path)
-            if not controlled_restart_used and max_attempts >= 2:
-                controlled_restart_used = True
-                logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, restart_reason)
-                continue
-            raise TransientDownloadError(f"{restart_reason}，已清理 .part")
-
-        if returncode != 0:
+            error = restart_partial(restart_reason)
+        elif returncode != 0:
             _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
-            raise _curl_error(returncode, status, stderr)
+            curl_error = _curl_error(returncode, status, stderr)
+            if not isinstance(curl_error, TransientDownloadError):
+                raise curl_error
+            error = curl_error
+        else:
+            if final_block is None or status is None or headers is None:
+                raise PermanentDownloadError("curl 未返回可解析的最终 HTTP 响应头")
+            try:
+                total_size = _prepare_curl_response(
+                    status,
+                    headers,
+                    resume_from,
+                    expected_size,
+                    resume_validator,
+                    task.file_name,
+                )
+            except (RestartDownloadError, PermanentDownloadError) as exc:
+                if not resume_from:
+                    raise
+                error = restart_partial(exc)
 
-        if final_block is None or status is None or headers is None:
-            raise PermanentDownloadError("curl 未返回可解析的最终 HTTP 响应头")
-        try:
-            total_size = _prepare_curl_response(
-                status,
-                headers,
-                resume_from,
-                expected_size,
-                resume_validator,
-                task.file_name,
-            )
-        except RestartDownloadError as exc:
-            _unlink_part(part_path)
-            if not controlled_restart_used and max_attempts >= 2:
-                controlled_restart_used = True
-                logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, exc)
-                continue
-            raise TransientDownloadError(f"{exc}，已清理 .part") from exc
-        except PermanentDownloadError as exc:
-            if resume_from:
-                _unlink_part(part_path)
-                if not controlled_restart_used and max_attempts >= 2:
-                    controlled_restart_used = True
-                    logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, exc)
-                    continue
-            raise
+            if error is None:
+                try:
+                    actual_size = part_path.stat().st_size
+                except OSError as exc:
+                    raise LocalFileError(f"无法检查临时文件 {part_path}: {exc}") from exc
+                if total_size is not None and actual_size != total_size:
+                    _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
+                    error = TransientDownloadError(
+                        f"大小校验失败: 本地 {actual_size} bytes, 远程 {total_size} bytes"
+                    )
+                elif not validate_data_file(part_path, deep=total_size is None):
+                    if resume_from:
+                        error = restart_partial(f"续传后文件结构校验失败: {task.file_name}")
+                    else:
+                        _unlink_part(part_path)
+                        raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
+                else:
+                    return _commit_curl_part(task, expected_size, cancel_event)
 
-        try:
-            actual_size = part_path.stat().st_size
-        except OSError as exc:
-            raise LocalFileError(f"无法检查临时文件 {part_path}: {exc}") from exc
-        if total_size is not None and actual_size != total_size:
-            _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
-            raise TransientDownloadError(f"大小校验失败: 本地 {actual_size} bytes, 远程 {total_size} bytes")
-        if not validate_data_file(part_path, deep=total_size is None):
-            _unlink_part(part_path)
-            if resume_from and not controlled_restart_used and max_attempts >= 2:
-                controlled_restart_used = True
-                logger.warning("curl resume restart source=%s file=%s error=续传后文件结构校验失败", source, task.file_name)
-                continue
-            if resume_from:
-                raise TransientDownloadError(f"续传后文件结构校验失败，已清理断点: {task.file_name}")
-            raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
-        return _commit_curl_part(task, expected_size, cancel_event)
+        logger.warning("download failed source=%s attempt=%s file=%s error=%s", source, attempt, task.file_name, error)
+        if attempt >= max_attempts:
+            raise error
+        delay = retry_wait(attempt, retry_after)
+        if options.progress:
+            console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {error}，等待 {delay:.0f}s")
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise KeyboardInterrupt
+        else:
+            time.sleep(delay)
+
+    raise TransientDownloadError("超过最大尝试次数")
 
 
 def download_from_url(
@@ -1012,6 +1025,7 @@ def download_from_url(
             expected_size,
             source,
             options,
+            console,
             logger,
             max_attempts,
             cancel_event,

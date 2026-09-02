@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import io
 import logging
 from pathlib import Path
 from unittest import mock
 
 import main
-from config import DOWNLOAD_TREE
 from core import (
     ConfigError,
     DownloadRunSummary,
@@ -32,8 +30,14 @@ def _tree(*paths: tuple[str, ...]) -> dict:
 
 
 class MainContractTests(OfflineTestCase):
-    def test_default_target_summary_lists_tree_leaves(self) -> None:
-        _options, targets = validate_download_tree(copy.deepcopy(DOWNLOAD_TREE))
+    def test_target_summary_lists_fixture_tree_leaves(self) -> None:
+        summary_tree = _tree(
+            ("mms", "mms1", "mec", "srvy", "l2", "epht89q"),
+            ("mms", "mms2", "mec", "srvy", "l2", "epht89q"),
+            ("mms", "mms3", "mec", "srvy", "l2", "epht89q"),
+            ("mms", "mms4", "mec", "srvy", "l2", "epht89q"),
+        )
+        _options, targets = validate_download_tree(summary_tree)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             main.print_target_summary(targets, main.Console())

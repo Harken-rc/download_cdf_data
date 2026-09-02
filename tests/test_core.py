@@ -4,7 +4,6 @@ import copy
 import tempfile
 from pathlib import Path
 
-from config import DOWNLOAD_TREE
 from core import (
     ConfigError,
     DEFAULT_TREE_OPTIONS,
@@ -15,6 +14,19 @@ from core import (
 )
 
 from tests.support import OfflineTestCase
+
+
+TEST_DOWNLOAD_TREE = {
+    "$download_dir": "/tmp/data",
+    "$time_range": ("2022-10-01", "2026-08-01"),
+    "$source_priority": ["official", "cdaweb", "spdf"],
+    "mms": {
+        "mms1": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
+        "mms2": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
+        "mms3": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
+        "mms4": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
+    },
+}
 
 
 class OptionsValidationTests(OfflineTestCase):
@@ -74,9 +86,9 @@ class OptionsValidationTests(OfflineTestCase):
 
 
 class DownloadTreeTests(OfflineTestCase):
-    def test_default_tree_expands_to_folder_leaf_targets(self) -> None:
-        options, targets = validate_download_tree(copy.deepcopy(DOWNLOAD_TREE))
-        self.assertEqual("/Volumes/KIOXIA/data", str(options.download_dir))
+    def test_fixture_tree_expands_to_folder_leaf_targets(self) -> None:
+        options, targets = validate_download_tree(copy.deepcopy(TEST_DOWNLOAD_TREE))
+        self.assertEqual("/tmp/data", str(options.download_dir))
         self.assertEqual(("official", "cdaweb", "spdf"), options.source_priority)
         self.assertEqual(4, len(targets))
         self.assertEqual(

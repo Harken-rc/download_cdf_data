@@ -19,9 +19,9 @@ DOWNLOAD_TREE = {
     "$source_priority": ["official", "cdaweb", "spdf"],
 
     "mms": {
-        "mms1": {"edp":{"brst": {"l2":{"dec":{}}}}},
-        "mms2": {"edp":{"brst": {"l2":{"dec":{}}}}},
-        "mms3": {"edp":{"brst": {"l2":{"dec":{}}}}},
-        "mms4": {"edp":{"brst": {"l2":{"dec":{}}}}},
+        "mms1": {"edp":{"brst": {"l2":{"dce":{}}}}},
+        "mms2": {"edp":{"brst": {"l2":{"dce":{}}}}},
+        "mms3": {"edp":{"brst": {"l2":{"dce":{}}}}},
+        "mms4": {"edp":{"brst": {"l2":{"dce":{}}}}},
         }   
     }

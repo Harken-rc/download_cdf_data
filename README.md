@@ -215,6 +215,7 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 ## 断点续传与换源
 
 - MMS SDC (LASP) 的 `public/data` 文件传输使用 PATH 中的系统 `curl`；LASP `file_names`/`file_info` 发现以及 CDAWeb、SPDF、Cluster official 文件传输仍使用 Python urllib。
+- LASP 的每次 Python 重试只启动一个 `curl --disable --retry 0` 进程；失败后保留本次新增的可信 `.part` 进度，下一次从最新断点继续，避免 curl 内部重试回退传输位置。
 - 文件先写入同目录的 `<filename>.part`，验证成功后再原子替换正式文件。
 - 续传元数据保存在 `<filename>.part.meta`。
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。

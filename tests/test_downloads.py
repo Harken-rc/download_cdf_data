@@ -685,7 +685,7 @@ class DownloadIntegrityTests(OfflineTestCase):
         self.assertEqual("\"error-response\"", final_block[1]["etag"])
         self.assertIsNone(downloads._select_final_curl_header_block(blocks, 200))
 
-    def test_mms_official_uses_curl_with_required_arguments_and_retry_count(self) -> None:
+    def test_mms_official_uses_one_attempt_per_curl_process(self) -> None:
         captured: list[str] = []
 
         def fake_run(args, _cancel_event):
@@ -713,6 +713,7 @@ class DownloadIntegrityTests(OfflineTestCase):
 
         self.assertEqual(len(CDF_PAYLOAD), written)
         self.assertEqual("/usr/bin/curl", captured[0])
+        self.assertEqual("--disable", captured[1])
         for option in (
             "--location",
             "--fail",
@@ -723,7 +724,7 @@ class DownloadIntegrityTests(OfflineTestCase):
             "--speed-time",
         ):
             self.assertIn(option, captured)
-        self.assertEqual("4", captured[captured.index("--retry") + 1])
+        self.assertEqual("0", captured[captured.index("--retry") + 1])
         self.assertEqual("20480", captured[captured.index("--speed-limit") + 1])
         self.assertEqual("120", captured[captured.index("--speed-time") + 1])
         self.assertNotIn("--user-agent", captured)
@@ -918,7 +919,7 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(CDF_PAYLOAD[:16], task.temp_path.read_bytes())
             self.assertEqual(("ETag", '"v1"'), downloads._load_resume_metadata(task.temp_path, task.remote_url))
 
-    def test_curl_416_restarts_only_once_with_remaining_retry_budget(self) -> None:
+    def test_curl_416_restarts_only_once_with_python_retry_budget(self) -> None:
         retry_counts: list[str] = []
         resume_headers: list[bool] = []
 
@@ -953,8 +954,109 @@ class DownloadIntegrityTests(OfflineTestCase):
                 written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
 
         self.assertEqual(len(CDF_PAYLOAD), written)
-        self.assertEqual(["2", "1"], retry_counts)
+        self.assertEqual(["0", "0"], retry_counts)
         self.assertEqual([True, False], resume_headers)
+
+    def test_python_retry_resumes_from_progress_added_by_failed_curl(self) -> None:
+        starting_sizes: list[int] = []
+        retry_counts: list[str] = []
+        if_range_headers: list[str | None] = []
+
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            starting_sizes.append(part_path.stat().st_size if part_path.exists() else 0)
+            retry_counts.append(args[args.index("--retry") + 1])
+            if_range_headers.append(
+                args[args.index("--header") + 1] if "--header" in args else None
+            )
+            if len(starting_sizes) == 1:
+                part_path.write_bytes(CDF_PAYLOAD[:16])
+                header_path.write_text(
+                    "HTTP/1.1 200 OK\r\n"
+                    'ETag: "v1"\r\n'
+                    f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 28, "CURL_HTTP_CODE:200", "low speed timeout", False
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 206 Partial Content\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD) - 16}\r\n"
+                f"Content-Range: bytes 16-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:206", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=2)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), mock.patch.object(downloads, "retry_wait", return_value=0):
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertEqual(len(CDF_PAYLOAD), written)
+        self.assertEqual([0, 16], starting_sizes)
+        self.assertEqual(["0", "0"], retry_counts)
+        self.assertEqual([None, 'If-Range: "v1"'], if_range_headers)
+
+    def test_python_curl_retry_stops_at_max_attempts(self) -> None:
+        retry_counts: list[str] = []
+
+        def fake_run(args, _cancel_event):
+            retry_counts.append(args[args.index("--retry") + 1])
+            Path(args[args.index("--dump-header") + 1]).write_text("", encoding="iso-8859-1")
+            return 28, "CURL_HTTP_CODE:000", "timeout", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=3)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), mock.patch.object(downloads, "retry_wait", return_value=0), self.assertRaises(
+                TransientDownloadError
+            ):
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertEqual(["0", "0", "0"], retry_counts)
+
+    def test_python_curl_retry_uses_final_retry_after_header(self) -> None:
+        calls = 0
+
+        def fake_run(args, _cancel_event):
+            nonlocal calls
+            calls += 1
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            if calls == 1:
+                header_path.write_text(
+                    "HTTP/1.1 429 Too Many Requests\r\n"
+                    "Retry-After: 7\r\nContent-Length: 0\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 22, "CURL_HTTP_CODE:429", "HTTP 429", False
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 200 OK\r\n"
+                f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:200", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=2)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), mock.patch.object(downloads, "retry_wait", return_value=0) as retry:
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        retry.assert_called_once_with(1, "7")
 
     def test_curl_nonzero_exit_codes_map_to_existing_error_types(self) -> None:
         self.assertIsInstance(downloads._curl_error(22, 429, ""), TransientDownloadError)
@@ -1055,6 +1157,45 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(len(CDF_PAYLOAD), written)
             self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
             self.assertFalse(task.temp_path.exists())
+
+    @unittest.skipUnless(shutil.which("curl"), "system curl is required for the loopback integration test")
+    def test_system_curl_retry_resumes_progress_from_previous_process(self) -> None:
+        requests: list[str | None] = []
+
+        def callback(handler):
+            range_header = handler.headers.get("Range")
+            requests.append(range_header)
+            if len(requests) == 1:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/octet-stream")
+                handler.send_header("Content-Length", str(len(CDF_PAYLOAD)))
+                handler.send_header("ETag", '"v1"')
+                handler.end_headers()
+                handler.wfile.write(CDF_PAYLOAD[:16])
+                handler.wfile.flush()
+                handler.close_connection = True
+                return
+            self.assertEqual("bytes=16-", range_header)
+            send_response(
+                handler,
+                206,
+                CDF_PAYLOAD[16:],
+                extra_headers={
+                    "Content-Range": f"bytes 16-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}",
+                    "ETag": '"v1"',
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=2)
+            task = self.make_task(root, server.url, source="official")
+            with mock.patch.object(downloads, "retry_wait", return_value=0):
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(len(CDF_PAYLOAD), written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            self.assertEqual([None, "bytes=16-"], requests)
 
     @unittest.skipUnless(shutil.which("curl"), "system curl is required for the loopback integration test")
     def test_system_curl_resumes_from_part_against_loopback_server(self) -> None:
