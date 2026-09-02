@@ -266,3 +266,32 @@ python3 main.py --dry-run
 ```
 
 日志应显示 `尝试 MMS SDC (LASP)...` 并快速生成逐文件计划；`--dry-run` 不下载数据。
+
+## LASP 多文件 batch probe
+
+`tools/lasp_batch_probe.py` 是独立诊断工具，不会接入 `main.py`，也不会写入
+`DOWNLOAD_TREE` 配置的正式下载目录。它串行检查 LASP `download/science?files=...`
+的最终响应头、ZIP entry/CRC/路径安全、两次完整响应的 SHA-256、真实 Range 响应，
+以及前缀与剩余字节拼接后的 ZIP 和 SHA-256。所有文件只写到仓库下的
+`probe_output/`，不会调用 `ZipFile.extractall()`。
+
+在 WSL 的仓库根目录运行（文件名必须是至少两个已确认存在的裸 CDF 文件名）：
+
+```bash
+python3 tools/lasp_batch_probe.py --clean \
+    mms1_edp_brst_l2_dce_20200801133613_v3.0.1.cdf \
+    mms1_edp_brst_l2_dce_20200801134103_v3.0.1.cdf
+```
+
+默认每次 LASP 请求启动至少间隔 5 秒，前缀 Range 目标为 10 MiB；工具不重试
+HTTP 429，也不并发或并行分段。只清理本工具已知输出时运行：
+
+```bash
+python3 tools/lasp_batch_probe.py --clean
+```
+
+未来若实现正式 batch downloader，ZIP entry 只能按 basename 映射回已经由
+`RemoteFile.local_rel_path` 确定的 `DownloadTask`，再写入 task 自己的临时路径、
+核对预期大小、调用 `validate_data_file()`，最后原子替换。ZIP 内目录不是正式
+落盘位置的权威来源，禁止直接向下载根目录执行 `extractall()`。若 probe 判定
+Range/resume 不安全，应采用较小 batch，并在 batch 失败时整体重下。

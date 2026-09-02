@@ -4,6 +4,7 @@ download_*.log
 *.part
 *.part.meta*
 .pytest_cache/
+probe_output/
 .DS_Store
 .DS_Store
 .DS_Store
