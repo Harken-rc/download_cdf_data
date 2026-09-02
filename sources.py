@@ -403,11 +403,31 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         if not target.parts or target.parts[0].lower() != "mms":
             raise SourceUnavailable("MMS SDC (LASP) 适配器只支持 mms。")
 
-        product_parts, year, month = split_target_date(target.parts[1:])
+        path_parts = target.parts[1:]
+        explicit_file = None
+        if path_parts and path_parts[-1].lower().endswith((".cdf", ".cdf.gz")):
+            explicit_file = path_parts[-1]
+            path_parts = path_parts[:-1]
+
+        explicit_day = None
+        if (
+            len(path_parts) >= 3
+            and re.fullmatch(r"\d{4}", path_parts[-3])
+            and re.fullmatch(r"0[1-9]|1[0-2]", path_parts[-2])
+            and re.fullmatch(r"0[1-9]|[12]\d|3[01]", path_parts[-1])
+        ):
+            try:
+                explicit_day = date(int(path_parts[-3]), int(path_parts[-2]), int(path_parts[-1]))
+            except ValueError as exc:
+                raise ResolveError(f"MMS SDC 路径包含无效日期: {target.user_path}") from exc
+            product_parts, year, month = path_parts[:-3], None, None
+        else:
+            product_parts, year, month = split_target_date(path_parts)
         if len(product_parts) not in {4, 5}:
             raise ResolveError(
                 "MMS SDC science 路径必须是 "
-                "mms/<spacecraft>/<instrument>/<mode>/<level>[/<descriptor>]: "
+                "mms/<spacecraft>/<instrument>/<mode>/<level>[/<descriptor>]"
+                "[/<YYYY>/<MM>[/<DD>]][/<file.cdf>]: "
                 f"{target.user_path}"
             )
         spacecraft, instrument, data_rate_mode, data_level, *descriptor = product_parts
@@ -415,12 +435,17 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
             raise ResolveError(f"MMS SDC spacecraft 必须是 mms1-mms4: {target.user_path}")
 
         start, end = target.start_date, target.end_date
-        if year is not None:
+        if explicit_day is not None:
+            range_start = range_end = explicit_day
+        elif year is not None:
             range_start = date(int(year), int(month), 1) if month is not None else date(int(year), 1, 1)
             if month is None:
                 range_end = date(int(year), 12, 31)
             else:
                 range_end = date(int(year), int(month), monthrange(int(year), int(month))[1])
+        else:
+            range_start = range_end = None
+        if range_start is not None and range_end is not None:
             start = max(start, range_start) if start is not None else range_start
             end = min(end, range_end) if end is not None else range_end
         if (start is None) != (end is None):
@@ -436,6 +461,8 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         }
         if descriptor:
             params["descriptor"] = descriptor[0].lower()
+        if explicit_file is not None:
+            params["file"] = explicit_file
         if start is not None and end is not None:
             params["start_date"] = start.isoformat()
             params["end_date"] = (end + timedelta(days=1)).isoformat()
@@ -478,12 +505,36 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         raise SourceUnavailable(f"MMS SDC API 超过最大尝试次数: {url}")
 
     @staticmethod
-    def _archive_parts(api_path: str, target: UserTarget) -> tuple[str, ...]:
+    def _archive_parts(
+        api_path: str,
+        target: UserTarget,
+        product_parts: tuple[str, ...],
+        record: dict,
+    ) -> tuple[str, ...]:
         parts = tuple(urllib.parse.unquote(part) for part in api_path.strip().strip("/").split("/") if part)
         if parts[:2] == ("mms", "data"):
             parts = parts[2:]
         elif parts[:1] == ("data",):
             parts = parts[1:]
+        elif len(parts) == 1:
+            timetag = record.get("timetag")
+            match = re.match(r"(\d{4})-(\d{2})-(\d{2})", timetag) if isinstance(timetag, str) else None
+            if match is None:
+                interval = _file_interval(parts[0], ())
+                if interval is None:
+                    raise SourceUnavailable(
+                        f"MMS SDC 裸文件名缺少可用于构造 public/data 路径的日期: {api_path!r}"
+                    )
+                file_day = interval[0]
+            else:
+                try:
+                    file_day = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                except ValueError as exc:
+                    raise SourceUnavailable(f"MMS SDC file_info 返回了无效 timetag: {timetag!r}") from exc
+            date_parts = (f"{file_day.year:04d}", f"{file_day.month:02d}")
+            if product_parts[2].lower() == "brst":
+                date_parts = (*date_parts, f"{file_day.day:02d}")
+            parts = (*tuple(part.lower() for part in product_parts), *date_parts, parts[0])
         if len(parts) < 2 or re.fullmatch(r"mms[1-4]", parts[0].lower()) is None:
             raise SourceUnavailable(f"MMS SDC file_names 返回了无法映射的路径: {api_path!r}")
         for part in parts:
@@ -508,19 +559,33 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         if not isinstance(records, list):
             raise SourceUnavailable("MMS SDC file_info JSON 缺少 files 列表。")
 
-        sizes: dict[str, int | None] = {}
+        record_by_name: dict[str, dict] = {}
         for record in records:
             if not isinstance(record, dict) or not isinstance(record.get("file_name"), str):
                 raise SourceUnavailable("MMS SDC file_info 返回了无效文件记录。")
-            raw_size = record.get("file_size")
-            sizes[record["file_name"]] = raw_size if type(raw_size) is int and raw_size >= 0 else None
+            file_name = record["file_name"]
+            if file_name in record_by_name:
+                raise SourceUnavailable(f"MMS SDC file_info 返回了重复文件名: {file_name}")
+            record_by_name[file_name] = record
+
+        api_paths = [item.strip() for item in names_text.split(",") if item.strip()]
+        names_from_paths = [urllib.parse.unquote(item.rstrip("/").rsplit("/", 1)[-1]) for item in api_paths]
+        if len(names_from_paths) != len(set(names_from_paths)):
+            raise SourceUnavailable("MMS SDC file_names 返回了重复文件名。")
+        if set(names_from_paths) != set(record_by_name):
+            raise SourceUnavailable(
+                "MMS SDC file_names 与 file_info 返回的文件集合不一致，拒绝生成不完整下载计划。"
+            )
+        if payload.get("files_were_truncated") is True:
+            self.logger.info(
+                "MMS SDC reports files_were_truncated=true; file_names/file_info sets match; "
+                "using individual public/data URLs"
+            )
 
         files: list[RemoteFile] = []
-        for api_path in (item.strip() for item in names_text.split(",")):
-            if not api_path:
-                continue
-            archive_parts = self._archive_parts(api_path, target)
-            file_name = archive_parts[-1]
+        for api_path, file_name in zip(api_paths, names_from_paths):
+            record = record_by_name[file_name]
+            archive_parts = self._archive_parts(api_path, target, product_parts, record)
             if target.file_glob is not None and not fnmatch.fnmatchcase(file_name, target.file_glob):
                 continue
             expected_prefix = tuple(part.lower() for part in product_parts)
@@ -551,7 +616,11 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
                     month=month,
                     version_text=version_text,
                     version=version,
-                    size=sizes.get(file_name),
+                    size=(
+                        record.get("file_size")
+                        if type(record.get("file_size")) is int and record["file_size"] >= 0
+                        else None
+                    ),
                     logical_key=(*local_rel_path.parts[:-1], logical_base_name(file_name)),
                 )
             )

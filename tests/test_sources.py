@@ -284,6 +284,25 @@ class MmsOfficialApiTests(OfflineTestCase):
                     self.assertEqual([spacecraft], query["sc_id"])
                     self.assertEqual([descriptor], query["descriptor"])
 
+    def test_explicit_day_path_is_converted_to_one_day_query(self) -> None:
+        parts = ("mms", "mms1", "edp", "brst", "l2", "dce", "2020", "08", "01")
+        target = UserTarget(parts, "/".join(parts), None, None)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            query = self.query(self.make_adapter(Path(temp_dir)), target)
+        self.assertEqual(["2020-08-01"], query["start_date"])
+        self.assertEqual(["2020-08-02"], query["end_date"])
+        self.assertEqual(["dce"], query["descriptor"])
+
+    def test_explicit_file_path_adds_file_constraint(self) -> None:
+        file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
+        parts = ("mms", "mms1", "edp", "brst", "l2", "dce", "2020", "08", "01", file_name)
+        target = UserTarget(parts, "/".join(parts), None, None)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            query = self.query(self.make_adapter(Path(temp_dir)), target)
+        self.assertEqual([file_name], query["file"])
+        self.assertEqual(["2020-08-01"], query["start_date"])
+        self.assertEqual(["2020-08-02"], query["end_date"])
+
     def test_api_results_become_direct_public_data_remote_files(self) -> None:
         file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
         api_path = f"mms/data/mms1/edp/brst/l2/dce/2020/08/01/{file_name}"
@@ -325,6 +344,38 @@ class MmsOfficialApiTests(OfflineTestCase):
 
         self.assertEqual([names[1]], [item.file_name for item in selected])
         self.assertEqual(1, adapter.stats.remote_lower_versions_skipped)
+
+    def test_documented_bare_filename_response_is_supported(self) -> None:
+        file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
+        info = json.dumps({
+            "files": [{
+                "file_name": file_name,
+                "file_size": 44927892,
+                "timetag": "2020-08-01T07:55:33",
+                "modified_date": "2021-01-12T08:38:12",
+            }],
+            "files_were_truncated": True,
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[file_name, info]):
+                files = adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
+
+        self.assertEqual(
+            Path("mms/mms1/edp/brst/l2/dce/2020/08/01") / file_name,
+            files[0].local_rel_path,
+        )
+
+    def test_file_names_and_file_info_mismatch_is_rejected(self) -> None:
+        name_from_paths = "mms1_fgm_brst_l2_20200801075533_v5.253.0.cdf"
+        name_from_info = "mms1_fgm_brst_l2_20200801080023_v5.253.0.cdf"
+        api_path = f"mms/data/mms1/fgm/brst/l2/2020/08/01/{name_from_paths}"
+        info = json.dumps({"files": [{"file_name": name_from_info, "file_size": 10}]})
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_path, info]):
+                with self.assertRaises(SourceUnavailable):
+                    adapter.resolve_target(self.make_target("mms1", "fgm"))
 
     def test_time_range_is_sent_to_api_before_any_directory_discovery(self) -> None:
         requested: list[str] = []

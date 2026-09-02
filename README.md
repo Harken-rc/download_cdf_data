@@ -178,7 +178,9 @@ MMS discovery 使用：
 - `file_info/science` 获取文件大小等元数据；
 - `public/data/<归档相对路径>` 作为单文件下载 URL。
 
-程序不使用多文件 `download/science` ZIP，因此一个 CDF 仍对应一个 `RemoteFile` 和一个下载任务，也不会遍历请求时间以外的 MMS 年/月目录。
+LASP 当前线上 `file_names` 实际返回 `mms/data/mms1/.../<file.cdf>` 路径，而 `file_info` 只返回裸 `file_name` 和元数据，所以两次查询各有用途。程序要求两个接口返回的文件名集合完全一致；不一致时会拒绝生成可能不完整的计划。同时也兼容文档所描述的裸文件名响应，并根据 `file_info.timetag` 映射到 `public/data` 目录。
+
+`files_were_truncated=true` 会在查询结果总大小超过批量下载上限时出现；实测此时 `file_names` 和 `file_info` 仍返回相同的文件名集合。程序不使用多文件 `download/science` ZIP，而是逐个访问 `public/data`，因此一个 CDF 仍对应一个 `RemoteFile` 和一个下载任务。显式 `YYYY/MM/DD` 和显式单个 CDF 路径也会转换为带日期或 `file=` 约束的 API 查询。
 
 程序从远程路径和文件名识别以下常见形式：
 
@@ -233,6 +235,8 @@ python3 -m unittest discover -s tests -v
 ## MMS SDC 人工 smoke test
 
 自动测试不访问公网。需要人工检查 LASP 时，可临时把 `config.py` 缩小为一天（burst 数据较多时还可缩短为实际有数据的一天）：
+
+示例中的 `/tmp/mms-smoke` 可直接用于临时验证；正式在 WSL 下载时，应把 `$download_dir` 改成该电脑真实挂载点，例如 `/mnt/<盘符>/...`，不要照搬 macOS 的 `/Volumes/...`。
 
 ```python
 DOWNLOAD_TREE = {
