@@ -44,6 +44,7 @@ from core import (
     validate_path_segment,
     compare_versions,
 )
+from lasp_limiter import LASP_HOST, LaspRequestLimiter
 
 
 HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
@@ -399,6 +400,26 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
     file_names_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_names/science"
     file_info_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_info/science"
 
+    def __init__(
+        self,
+        options: Options,
+        stats: ResolveStats,
+        logger: logging.Logger,
+        lasp_limiter: LaspRequestLimiter | None = None,
+        console=None,
+    ) -> None:
+        super().__init__(options, stats, logger)
+        self.lasp_limiter = lasp_limiter or LaspRequestLimiter(
+            options.lasp_min_request_interval_seconds
+        )
+        self.console = console
+        self._api_cache: dict[str, str] = {}
+
+    def fetch_text(self, url: str) -> str:
+        """Keep any LASP HTML/API read on the same host-wide limiter."""
+
+        return self._fetch_api_text(url)
+
     def _query_parts(self, target: UserTarget) -> tuple[dict[str, str], tuple[str, ...]]:
         if not target.parts or target.parts[0].lower() != "mms":
             raise SourceUnavailable("MMS SDC (LASP) 适配器只支持 mms。")
@@ -473,7 +494,11 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         return f"{endpoint}?{urllib.parse.urlencode(params)}"
 
     def _fetch_api_text(self, url: str) -> str:
+        if self.options.cache_remote_listing and url in self._api_cache:
+            return self._api_cache[url]
         for attempt in range(1, self.options.max_retries + 1):
+            self.lasp_limiter.acquire()
+            cooldown = None
             try:
                 with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
                     content_type = response.headers.get("Content-Type", "").lower()
@@ -481,16 +506,46 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
                         raise SourceUnavailable(
                             f"MMS SDC API 返回错误文档 Content-Type={content_type}: {url}"
                         )
-                    return response.read().decode("utf-8", errors="strict")
+                    text = response.read().decode("utf-8", errors="strict")
+                self.lasp_limiter.record_success()
+                if self.options.cache_remote_listing:
+                    self._api_cache[url] = text
+                return text
             except urllib.error.HTTPError as exc:
-                if exc.code in {408, 425, 429} or 500 <= exc.code < 600:
-                    error = SourceUnavailable(f"MMS SDC API 暂时不可用 HTTP {exc.code}: {url}")
-                else:
-                    raise ResolveError(f"MMS SDC API 请求被拒绝 HTTP {exc.code}: {url}") from exc
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    if exc.code == 429:
+                        cooldown = self.lasp_limiter.record_429(retry_after)
+                    if exc.code in {408, 425, 429} or 500 <= exc.code < 600:
+                        error = SourceUnavailable(f"MMS SDC API 暂时不可用 HTTP {exc.code}: {url}")
+                    else:
+                        raise ResolveError(f"MMS SDC API 请求被拒绝 HTTP {exc.code}: {url}") from exc
+                finally:
+                    exc.close()
             except SourceUnavailable as exc:
                 error = exc
             except (UnicodeError, urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
                 error = SourceUnavailable(f"MMS SDC API 读取失败: {url}: {exc}")
+            finally:
+                self.lasp_limiter.release()
+
+            if cooldown is not None:
+                self.logger.warning(
+                    "LASP rate limited source=official host=%s HTTP=429 attempt=%s/%s "
+                    "Retry-After=%r global_cooldown=%.3fs next_allowed_request=%s url=%s",
+                    LASP_HOST,
+                    attempt,
+                    self.options.max_retries,
+                    cooldown.retry_after,
+                    cooldown.seconds,
+                    cooldown.next_allowed_utc.isoformat(),
+                    url,
+                )
+                if self.console is not None and self.options.progress:
+                    self.console.print(
+                        f"[{time.strftime('%H:%M:%S')}] LASP 返回 HTTP 429，全局暂停 "
+                        f"{cooldown.seconds:.0f}s（discovery {attempt}/{self.options.max_retries}）"
+                    )
 
             self.logger.warning(
                 "MMS SDC API read failed attempt=%s/%s url=%s error=%s",
@@ -501,7 +556,8 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
             )
             if attempt >= self.options.max_retries:
                 raise error
-            time.sleep(min(2 ** (attempt - 1), 10) + random.uniform(0.0, 0.5))
+            if cooldown is None:
+                time.sleep(min(2 ** (attempt - 1), 10) + random.uniform(0.0, 0.5))
         raise SourceUnavailable(f"MMS SDC API 超过最大尝试次数: {url}")
 
     @staticmethod
@@ -752,13 +808,21 @@ class EsaCsaSourceAdapter:
         return files
 
 
-def adapter_for(source: str, mission: str, options: Options, stats: ResolveStats, logger: logging.Logger):
+def adapter_for(
+    source: str,
+    mission: str,
+    options: Options,
+    stats: ResolveStats,
+    logger: logging.Logger,
+    lasp_limiter: LaspRequestLimiter | None = None,
+    console=None,
+):
     if source == "spdf":
         return SpdfSourceAdapter(options, stats, logger)
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
     if source == "official" and mission == "mms":
-        return MmsOfficialSourceAdapter(options, stats, logger)
+        return MmsOfficialSourceAdapter(options, stats, logger, lasp_limiter, console)
     if source == "official" and mission == "cluster":
         return EsaCsaSourceAdapter(options, stats, logger)
     raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
@@ -785,16 +849,34 @@ def select_latest_remote(files: list[RemoteFile], stats: ResolveStats) -> list[R
 class ResolverSession:
     """Own adapters and successful directory caches for one program run."""
 
-    def __init__(self, options: Options, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        options: Options,
+        logger: logging.Logger,
+        console=None,
+        lasp_limiter: LaspRequestLimiter | None = None,
+    ) -> None:
         self.options = options
         self.logger = logger
+        self.console = console
         self.stats = ResolveStats()
+        self.lasp_limiter = lasp_limiter or LaspRequestLimiter(
+            options.lasp_min_request_interval_seconds
+        )
         self._adapters: dict[tuple[str, str], object] = {}
 
     def adapter(self, source: str, mission: str):
         key = (source, "archive") if source in {"cdaweb", "spdf"} else (source, mission)
         if key not in self._adapters:
-            self._adapters[key] = adapter_for(source, mission, self.options, self.stats, self.logger)
+            self._adapters[key] = adapter_for(
+                source,
+                mission,
+                self.options,
+                self.stats,
+                self.logger,
+                self.lasp_limiter,
+                self.console,
+            )
         return self._adapters[key]
 
 

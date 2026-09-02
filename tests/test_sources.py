@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import json
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -20,6 +20,7 @@ from sources import (
     resolve_targets,
     select_latest_remote,
 )
+from lasp_limiter import LaspCooldown, LaspRequestLimiter
 
 from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
@@ -38,6 +39,7 @@ def _make_options(download_dir: Path, *, cache: bool = True):
             "overwrite_lower_version": True,
             "progress": False,
             "cache_remote_listing": cache,
+            "lasp_min_request_interval_seconds": 0,
         }
     )
     return validate_options(raw)
@@ -410,6 +412,77 @@ class MmsOfficialApiTests(OfflineTestCase):
         with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
             adapter = self.make_adapter(Path(temp_dir))
             self.assertEqual(body.decode(), adapter._fetch_api_text(server.url))
+
+    def test_identical_successful_api_query_is_cached(self) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"Content-Type": "text/plain"}
+        response.read.return_value = b"file.cdf"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            with mock.patch.object(sources.urllib.request, "urlopen", return_value=response) as urlopen:
+                first = adapter._fetch_api_text(adapter.file_names_api)
+                second = adapter._fetch_api_text(adapter.file_names_api)
+        self.assertEqual("file.cdf", first)
+        self.assertEqual(first, second)
+        urlopen.assert_called_once()
+
+    def test_discovery_429_uses_global_limiter_before_retrying_same_source(self) -> None:
+        limiter = mock.Mock(spec=LaspRequestLimiter)
+        limiter.record_429.return_value = LaspCooldown(
+            120.0,
+            "120",
+            True,
+            datetime(2026, 9, 2, 13, 2, tzinfo=timezone.utc),
+            1,
+        )
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"Content-Type": "text/plain"}
+        response.read.return_value = b"file.cdf"
+        error = sources.urllib.error.HTTPError(
+            "https://lasp.colorado.edu/test",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "120"},
+            None,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw = dict(DEFAULT_TREE_OPTIONS)
+            raw.update(
+                {
+                    "download_dir": temp_dir,
+                    "source_priority": ["official"],
+                    "max_concurrent": 1,
+                    "max_retries": 2,
+                    "timeout_seconds": 1,
+                    "confirm_before_download": False,
+                    "resume": True,
+                    "overwrite_lower_version": True,
+                    "progress": False,
+                    "cache_remote_listing": True,
+                    "lasp_min_request_interval_seconds": 0,
+                }
+            )
+            adapter = sources.MmsOfficialSourceAdapter(
+                validate_options(raw),
+                ResolveStats(),
+                mock.Mock(spec=logging.Logger),
+                limiter,
+            )
+            with mock.patch.object(
+                sources.urllib.request,
+                "urlopen",
+                side_effect=[error, response],
+            ), mock.patch.object(sources.time, "sleep") as sleep:
+                text = adapter._fetch_api_text(adapter.file_info_api)
+
+        self.assertEqual("file.cdf", text)
+        limiter.record_429.assert_called_once_with("120")
+        self.assertEqual(2, limiter.acquire.call_count)
+        self.assertEqual(2, limiter.release.call_count)
+        sleep.assert_not_called()
 
 
 class ResolverCacheTests(OfflineTestCase):

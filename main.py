@@ -77,6 +77,7 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     mission = next(iter(missions)) if len(missions) == 1 else None
     console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
+    console.print(f"  LASP 请求启动最小间隔: {options.lasp_min_request_interval_seconds:g}s")
     ranges = list(dict.fromkeys((item.start_date, item.end_date) for item in targets))
     if len(ranges) == 1:
         start, end = ranges[0]
@@ -157,7 +158,7 @@ def run_targets(
     console: Console,
     logger: logging.Logger,
 ) -> int:
-    session = ResolverSession(options, logger)
+    session = ResolverSession(options, logger, console)
     overall = DownloadRunSummary()
     plan_totals = {
         "remote": 0,
@@ -230,7 +231,14 @@ def run_targets(
             if should_download:
                 try:
                     options.download_dir.mkdir(parents=True, exist_ok=True)
-                    summary = execute_downloads(tasks, options, console, logger, label=target.user_path)
+                    summary = execute_downloads(
+                        tasks,
+                        options,
+                        console,
+                        logger,
+                        label=target.user_path,
+                        lasp_limiter=session.lasp_limiter,
+                    )
                 except OSError as exc:
                     raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
                 except DownloadSourceUnavailable as exc:

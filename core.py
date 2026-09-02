@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -62,6 +63,7 @@ class Options:
     overwrite_lower_version: bool
     progress: bool
     cache_remote_listing: bool
+    lasp_min_request_interval_seconds: float
     max_concurrent_was_limited: bool = False
     configured_max_concurrent: int = 0
 
@@ -337,12 +339,23 @@ def _require_positive_int(raw: dict, field: str) -> int:
     return value
 
 
+def _require_nonnegative_number(raw: dict, field: str) -> float:
+    value = raw[field]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"DOWNLOAD_OPTIONS['{field}'] 必须是 >= 0 的有限数字。")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ConfigError(f"DOWNLOAD_OPTIONS['{field}'] 必须是 >= 0 的有限数字。")
+    return parsed
+
+
 def validate_options(raw: dict) -> Options:
     if not isinstance(raw, dict):
         raise ConfigError("DOWNLOAD_OPTIONS 必须是 dict。")
     required = {
         "download_dir", "source_priority", "max_concurrent", "max_retries", "timeout_seconds",
         "confirm_before_download", "resume", "overwrite_lower_version", "progress", "cache_remote_listing",
+        "lasp_min_request_interval_seconds",
     }
     missing = sorted(required - set(raw))
     unknown = sorted(set(raw) - required)
@@ -380,6 +393,9 @@ def validate_options(raw: dict) -> Options:
         overwrite_lower_version=_require_bool(raw, "overwrite_lower_version"),
         progress=_require_bool(raw, "progress"),
         cache_remote_listing=_require_bool(raw, "cache_remote_listing"),
+        lasp_min_request_interval_seconds=_require_nonnegative_number(
+            raw, "lasp_min_request_interval_seconds"
+        ),
         max_concurrent_was_limited=configured > MAX_CONCURRENT_LIMIT,
         configured_max_concurrent=configured,
     )
@@ -429,8 +445,9 @@ def month_bounds(year: str, month: str | None) -> tuple[date, date]:
 
 DEFAULT_TREE_OPTIONS = {
     "source_priority": ["official", "cdaweb", "spdf"],
-    "max_concurrent": 5,
+    "max_concurrent": 1,
     "max_retries": 5,
+    "lasp_min_request_interval_seconds": 5,
     "timeout_seconds": 60,
     "confirm_before_download": True,
     "resume": True,
@@ -446,7 +463,13 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     if not isinstance(raw, dict) or not raw:
         raise ConfigError("DOWNLOAD_TREE 必须是非空 dict。")
 
-    allowed_controls = {"$download_dir", "$time_range", "$file_glob", "$source_priority"}
+    allowed_controls = {
+        "$download_dir",
+        "$time_range",
+        "$file_glob",
+        "$source_priority",
+        "$lasp_min_request_interval_seconds",
+    }
     unknown_controls: list[str] = []
 
     raw_dir = raw.get("$download_dir")
@@ -457,6 +480,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     options_raw["download_dir"] = raw_dir
     if "$source_priority" in raw:
         options_raw["source_priority"] = raw["$source_priority"]
+    if "$lasp_min_request_interval_seconds" in raw:
+        options_raw["lasp_min_request_interval_seconds"] = raw["$lasp_min_request_interval_seconds"]
     options = validate_options(options_raw)
 
     root_range = (
@@ -496,6 +521,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$download_dir 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$source_priority" and parts:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
+                if key == "$lasp_min_request_interval_seconds" and parts:
+                    raise ConfigError("$lasp_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
                 continue
             clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
             children.append((clean, child))

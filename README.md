@@ -19,6 +19,7 @@
 - `core.py`：数据模型、配置校验和公共函数。
 - `sources.py`：CDAWeb/SPDF 目录读取、树遍历和日期过滤。
 - `downloads.py`：本地计划、续传、校验和并发下载。
+- `lasp_limiter.py`：LASP host 级单并发、请求启动间隔和 429 全局冷却。
 - `tests/`：不访问公网的离线回归测试。
 
 不要单独执行 `core.py`、`sources.py` 或 `downloads.py`。
@@ -53,6 +54,7 @@ DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
     "$time_range": ("2026-01-01", "2026-04-01"),
     "$source_priority": ["official", "cdaweb", "spdf"],
+    "$lasp_min_request_interval_seconds": 5,
 
     "mms": {
         "mms2": {
@@ -71,12 +73,13 @@ DOWNLOAD_TREE = {
 - `$download_dir` 是本地下载根目录。
 - `$time_range` 是包含首尾日期的闭区间。
 - `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
+- `$lasp_min_request_interval_seconds` 限制 LASP 新请求的启动频率，默认 5 秒；它只作用于 MMS SDC (LASP)。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
 - 本地完整保留 CDAWeb 相对路径，不重新组织目录。
 
-`official` 会按 mission 路由：MMS 使用 MMS SDC (LASP)，Cluster 使用 ESA CSA，其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始，不会误用 MMS 适配器。`$source_priority` 只能写在根节点。
+`official` 会按 mission 路由：MMS 使用 MMS SDC (LASP)，Cluster 使用 ESA CSA，其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始，不会误用 MMS 适配器。`$source_priority` 和 `$lasp_min_request_interval_seconds` 只能写在根节点。
 
 上例文件会保存为：
 
@@ -215,7 +218,13 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 ## 断点续传与换源
 
 - MMS SDC (LASP) 的 `public/data` 文件传输使用 PATH 中的系统 `curl`；LASP `file_names`/`file_info` 发现以及 CDAWeb、SPDF、Cluster official 文件传输仍使用 Python urllib。
+- 一个程序运行内，LASP `file_names/science`、`file_info/science` 和 `public/data` 共享同一个 host 级 limiter：无论全局下载并发设为多少，LASP 同时最多只有一个活动 HTTP 请求。
+- limiter 约束 request start，而不是在请求完成后固定 sleep；若一个文件的传输时间已经超过最小间隔，下一个 LASP 请求可在槽位释放后立即开始。
+- 任一 LASP 请求收到 429 后，会在释放活动请求槽之前发布全局 cooldown。合法 `Retry-After` 支持 delta-seconds 和 HTTP-date；缺失或异常时依次使用 30、60、120、240、300 秒退避，最大保持 300 秒。
+- 429 后提高的请求启动间隔不会因一次成功立即清零；每累计两个成功请求才减半，直至恢复到配置的基础间隔。cooldown 等待使用可取消事件，Ctrl+C 不需要等完整冷却时间。
+- `cache_remote_listing=True` 时，完全相同且成功的 MMS API URL 会复用响应，避免重复 `file_names`/`file_info` 请求；查询参数和文件选择语义不变。
 - LASP 的每次 Python 重试只启动一个 `curl --disable --retry 0` 进程；失败后保留本次新增的可信 `.part` 进度，下一次从最新断点继续，避免 curl 内部重试回退传输位置。
+- `max_retries` 是每个文件的 Python 总尝试预算；例如设为 5 时最多启动 5 个 curl subprocess，429 会先在当前 LASP source 内冷却重试，耗尽预算后才沿用既有 source fallback。
 - 文件先写入同目录的 `<filename>.part`，验证成功后再原子替换正式文件。
 - 续传元数据保存在 `<filename>.part.meta`。
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。

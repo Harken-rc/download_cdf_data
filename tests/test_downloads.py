@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -23,6 +25,7 @@ from downloads import (
     execute_downloads,
     size_matches,
 )
+from lasp_limiter import LaspCooldown, LaspRequestLimiter
 
 from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
@@ -47,6 +50,7 @@ class DownloadIntegrityTests(OfflineTestCase):
                 "overwrite_lower_version": overwrite,
                 "progress": False,
                 "cache_remote_listing": True,
+                "lasp_min_request_interval_seconds": 0,
             }
         )
         return validate_options(raw)
@@ -82,7 +86,7 @@ class DownloadIntegrityTests(OfflineTestCase):
         parameters = inspect.signature(DownloadTask).parameters
         return DownloadTask(**{key: value for key, value in values.items() if key in parameters})
 
-    def run_download(self, task, options, *, expected_size=None, attempts=None):
+    def run_download(self, task, options, *, expected_size=None, attempts=None, lasp_limiter=None):
         return download_from_url(
             task,
             task.remote_url,
@@ -92,6 +96,7 @@ class DownloadIntegrityTests(OfflineTestCase):
             mock.Mock(),
             mock.Mock(spec=logging.Logger),
             attempt_limit=attempts,
+            lasp_limiter=lasp_limiter,
         )
 
     def write_resumable_part(self, task, payload: bytes, validator: str = '"v1"') -> None:
@@ -565,6 +570,76 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(len(CDF_PAYLOAD), summary.bytes_written)
             self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
 
+    def test_threaded_executor_serializes_lasp_curl_processes_only(self) -> None:
+        active = 0
+        peak_active = 0
+        active_lock = threading.Lock()
+
+        def fake_run(args, _cancel_event):
+            nonlocal active, peak_active
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            with active_lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                time.sleep(0.05)
+                part_path.write_bytes(CDF_PAYLOAD)
+                header_path.write_text(
+                    "HTTP/1.1 200 OK\r\n"
+                    'ETag: "v1"\r\n'
+                    f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 0, "CURL_HTTP_CODE:200", "", False
+            finally:
+                with active_lock:
+                    active -= 1
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw = dict(DEFAULT_TREE_OPTIONS)
+            raw.update(
+                {
+                    "download_dir": str(root),
+                    "source_priority": ["official", "cdaweb"],
+                    "max_concurrent": 2,
+                    "max_retries": 1,
+                    "timeout_seconds": 2,
+                    "confirm_before_download": False,
+                    "resume": True,
+                    "overwrite_lower_version": True,
+                    "progress": False,
+                    "cache_remote_listing": True,
+                    "lasp_min_request_interval_seconds": 0,
+                }
+            )
+            options = validate_options(raw)
+            first = self.make_task(
+                root,
+                "https://lasp.example/first.cdf",
+                local_path=root / "mms" / "first.cdf",
+                source="official",
+            )
+            second = self.make_task(
+                root,
+                "https://lasp.example/second.cdf",
+                local_path=root / "mms" / "second.cdf",
+                source="official",
+            )
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ):
+                summary = execute_downloads(
+                    [first, second],
+                    options,
+                    mock.Mock(),
+                    mock.Mock(spec=logging.Logger),
+                )
+
+        self.assertEqual(2, summary.downloaded)
+        self.assertEqual(1, peak_active)
+
     def test_exhausted_transient_failure_requests_a_month_source_switch(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1003,6 +1078,81 @@ class DownloadIntegrityTests(OfflineTestCase):
         self.assertEqual(["0", "0"], retry_counts)
         self.assertEqual([None, 'If-Range: "v1"'], if_range_headers)
 
+    def test_failed_curl_keeps_new_part_length_for_the_next_attempt(self) -> None:
+        starting_sizes: list[int] = []
+
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            starting_sizes.append(part_path.stat().st_size)
+            if len(starting_sizes) == 1:
+                part_path.write_bytes(CDF_PAYLOAD[:18])
+                header_path.write_text(
+                    "HTTP/1.1 206 Partial Content\r\n"
+                    'ETag: "v1"\r\n'
+                    f"Content-Length: {len(CDF_PAYLOAD) - 10}\r\n"
+                    f"Content-Range: bytes 10-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 28, "CURL_HTTP_CODE:206", "timeout", False
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 206 Partial Content\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD) - 18}\r\n"
+                f"Content-Range: bytes 18-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:206", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=2)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:10])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), mock.patch.object(downloads, "retry_wait", return_value=0):
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertEqual(len(CDF_PAYLOAD), written)
+        self.assertEqual([10, 18], starting_sizes)
+
+    def test_http_429_does_not_delete_a_trusted_part(self) -> None:
+        limiter = mock.Mock(spec=LaspRequestLimiter)
+        limiter.record_429.return_value = LaspCooldown(
+            30.0,
+            None,
+            False,
+            datetime(2026, 9, 2, 13, 0, 30, tzinfo=timezone.utc),
+            1,
+        )
+
+        def fake_run(args, _cancel_event):
+            header_path = Path(args[args.index("--dump-header") + 1])
+            header_path.write_text(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 22, "CURL_HTTP_CODE:429", "HTTP 429", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:10])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), self.assertRaises(TransientDownloadError):
+                self.run_download(
+                    task,
+                    options,
+                    expected_size=len(CDF_PAYLOAD),
+                    lasp_limiter=limiter,
+                )
+            self.assertEqual(CDF_PAYLOAD[:10], task.temp_path.read_bytes())
+            self.assertEqual(("ETag", '"v1"'), downloads._load_resume_metadata(task.temp_path, task.remote_url))
+
     def test_python_curl_retry_stops_at_max_attempts(self) -> None:
         retry_counts: list[str] = []
 
@@ -1013,7 +1163,7 @@ class DownloadIntegrityTests(OfflineTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            options = self.make_options(root, retries=3)
+            options = self.make_options(root, retries=5)
             task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
             with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
                 downloads, "_run_curl_process", side_effect=fake_run
@@ -1022,10 +1172,18 @@ class DownloadIntegrityTests(OfflineTestCase):
             ):
                 self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
 
-        self.assertEqual(["0", "0", "0"], retry_counts)
+        self.assertEqual(["0", "0", "0", "0", "0"], retry_counts)
 
     def test_python_curl_retry_uses_final_retry_after_header(self) -> None:
         calls = 0
+        limiter = mock.Mock(spec=LaspRequestLimiter)
+        limiter.record_429.return_value = LaspCooldown(
+            7.0,
+            "7",
+            True,
+            datetime(2026, 9, 2, 13, 0, 7, tzinfo=timezone.utc),
+            1,
+        )
 
         def fake_run(args, _cancel_event):
             nonlocal calls
@@ -1053,10 +1211,17 @@ class DownloadIntegrityTests(OfflineTestCase):
             task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
             with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
                 downloads, "_run_curl_process", side_effect=fake_run
-            ), mock.patch.object(downloads, "retry_wait", return_value=0) as retry:
-                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+            ):
+                self.run_download(
+                    task,
+                    options,
+                    expected_size=len(CDF_PAYLOAD),
+                    lasp_limiter=limiter,
+                )
 
-        retry.assert_called_once_with(1, "7")
+        limiter.record_429.assert_called_once_with("7")
+        self.assertEqual(2, limiter.acquire.call_count)
+        self.assertEqual(2, limiter.release.call_count)
 
     def test_curl_nonzero_exit_codes_map_to_existing_error_types(self) -> None:
         self.assertIsInstance(downloads._curl_error(22, 429, ""), TransientDownloadError)

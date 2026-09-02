@@ -15,8 +15,9 @@ from __future__ import annotations
 
 DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
-    "$time_range": ("2022-10-01", "2026-08-01"),
+    "$time_range": ("2020-08-01", "2021-01-01"),
     "$source_priority": ["official", "cdaweb", "spdf"],
+    "$lasp_min_request_interval_seconds": 5,
 
     "mms": {
         "mms1": {"edp":{"brst": {"l2":{"dce":{}}}}},

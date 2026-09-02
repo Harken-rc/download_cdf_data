@@ -84,6 +84,19 @@ class OptionsValidationTests(OfflineTestCase):
             options = validate_options(raw)
             self.assertEqual(("spdf", "cdaweb", "official"), options.source_priority)
 
+    def test_lasp_request_interval_requires_a_nonnegative_finite_number(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for invalid in (True, -1, float("inf"), float("nan"), "5"):
+                with self.subTest(invalid=invalid):
+                    raw = self.valid_options(Path(temp_dir))
+                    raw["lasp_min_request_interval_seconds"] = invalid
+                    with self.assertRaises(ConfigError):
+                        validate_options(raw)
+
+            raw = self.valid_options(Path(temp_dir))
+            raw["lasp_min_request_interval_seconds"] = 2.5
+            self.assertEqual(2.5, validate_options(raw).lasp_min_request_interval_seconds)
+
 
 class DownloadTreeTests(OfflineTestCase):
     def test_fixture_tree_expands_to_folder_leaf_targets(self) -> None:

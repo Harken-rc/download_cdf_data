@@ -35,6 +35,7 @@ from core import (
     logical_base_name,
     parse_version,
 )
+from lasp_limiter import LASP_HOST, LaspRequestLimiter
 
 
 CHUNK_SIZE = 1024 * 1024
@@ -799,6 +800,7 @@ def _download_mms_sdc_with_curl(
     logger: logging.Logger,
     max_attempts: int,
     cancel_event: threading.Event | None,
+    lasp_limiter: LaspRequestLimiter,
 ) -> int:
     curl_path = shutil.which("curl")
     if curl_path is None:
@@ -877,13 +879,39 @@ def _download_mms_sdc_with_curl(
             args.extend(("--header", f"If-Range: {resume_validator[1]}"))
         args.append(url)
 
-        returncode, stdout, stderr, interrupted = _run_curl_process(args, cancel_event)
-        blocks = _read_curl_header_blocks(header_path)
-        final_http_code = _curl_http_code(stdout)
-        final_block = _select_final_curl_header_block(blocks, final_http_code)
-        status = final_block[0] if final_block is not None else final_http_code
-        headers = final_block[1] if final_block is not None else None
-        _remove_path(header_path, "curl 临时响应头")
+        cooldown = None
+        lasp_limiter.acquire(cancel_event)
+        try:
+            returncode, stdout, stderr, interrupted = _run_curl_process(args, cancel_event)
+            blocks = _read_curl_header_blocks(header_path)
+            final_http_code = _curl_http_code(stdout)
+            final_block = _select_final_curl_header_block(blocks, final_http_code)
+            status = final_block[0] if final_block is not None else final_http_code
+            headers = final_block[1] if final_block is not None else None
+            if status == 429:
+                retry_after_value = headers.get("retry-after") if headers is not None else None
+                cooldown = lasp_limiter.record_429(retry_after_value)
+        finally:
+            lasp_limiter.release()
+            _remove_path(header_path, "curl 临时响应头")
+
+        if cooldown is not None:
+            logger.warning(
+                "LASP rate limited source=official host=%s HTTP=429 attempt=%s/%s "
+                "Retry-After=%r global_cooldown=%.3fs next_allowed_request=%s file=%s",
+                LASP_HOST,
+                attempt,
+                max_attempts,
+                cooldown.retry_after,
+                cooldown.seconds,
+                cooldown.next_allowed_utc.isoformat(),
+                task.file_name,
+            )
+            if options.progress:
+                console.print(
+                    f"[{now_text()}] LASP 返回 HTTP 429，全局暂停 {cooldown.seconds:.0f}s "
+                    f"（{attempt}/{max_attempts}，{task.file_name}）"
+                )
 
         response_validator = _curl_response_validator(headers) if headers is not None else None
         invalid_resumed_object = bool(
@@ -978,14 +1006,17 @@ def _download_mms_sdc_with_curl(
                         _unlink_part(part_path)
                         raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
                 else:
-                    return _commit_curl_part(task, expected_size, cancel_event)
+                    written = _commit_curl_part(task, expected_size, cancel_event)
+                    lasp_limiter.record_success()
+                    return written
 
         logger.warning("download failed source=%s attempt=%s file=%s error=%s", source, attempt, task.file_name, error)
         if attempt >= max_attempts:
             raise error
-        delay = retry_wait(attempt, retry_after)
+        delay = 0.0 if cooldown is not None else retry_wait(attempt, retry_after)
         if options.progress:
-            console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {error}，等待 {delay:.0f}s")
+            if cooldown is None:
+                console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {error}，等待 {delay:.0f}s")
         if cancel_event is not None:
             if cancel_event.wait(delay):
                 raise KeyboardInterrupt
@@ -1005,6 +1036,7 @@ def download_from_url(
     logger: logging.Logger,
     attempt_limit: int | None = None,
     cancel_event: threading.Event | None = None,
+    lasp_limiter: LaspRequestLimiter | None = None,
 ) -> int:
     ensure_within_root(options.download_dir, task.local_path)
     ensure_within_root(options.download_dir, task.temp_path)
@@ -1019,6 +1051,9 @@ def download_from_url(
     part_path = task.temp_path
     max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
     if task.source == "official" and task.mission.lower() == "mms":
+        limiter = lasp_limiter or LaspRequestLimiter(
+            options.lasp_min_request_interval_seconds
+        )
         return _download_mms_sdc_with_curl(
             task,
             url,
@@ -1029,6 +1064,7 @@ def download_from_url(
             logger,
             max_attempts,
             cancel_event,
+            limiter,
         )
     for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -1144,6 +1180,7 @@ def execute_task(
     console,
     logger: logging.Logger,
     cancel_event: threading.Event,
+    lasp_limiter: LaspRequestLimiter | None = None,
 ) -> DownloadResult:
     started = time.time()
     if task.action == "skip":
@@ -1155,7 +1192,17 @@ def execute_task(
         return DownloadResult("skipped", task.file_name, task.user_path, task.source, size, removed, time.time() - started, task.skip_reason)
 
     try:
-        written = download_from_url(task, task.remote_url, task.size, task.source, options, console, logger, cancel_event=cancel_event)
+        written = download_from_url(
+            task,
+            task.remote_url,
+            task.size,
+            task.source,
+            options,
+            console,
+            logger,
+            cancel_event=cancel_event,
+            lasp_limiter=lasp_limiter,
+        )
         removed = remove_lower_versions(task.replace_candidates, options.download_dir, logger) if options.overwrite_lower_version else 0
         return DownloadResult("downloaded", task.file_name, task.user_path, task.source, written, removed, time.time() - started, "下载完成")
     except LocalFileError:
@@ -1173,10 +1220,14 @@ def execute_downloads(
     console,
     logger: logging.Logger,
     label: str | None = None,
+    lasp_limiter: LaspRequestLimiter | None = None,
 ) -> DownloadRunSummary:
     summary = DownloadRunSummary(total=len(tasks))
     if not tasks:
         return summary
+    run_lasp_limiter = lasp_limiter or LaspRequestLimiter(
+        options.lasp_min_request_interval_seconds
+    )
     if options.progress:
         prefix = f"[下载 {label}] " if label else ""
         console.print(f"{prefix}开始: {len(tasks)} 个文件，{options.max_concurrent} 并发，每文件最多尝试 {options.max_retries} 次")
@@ -1193,7 +1244,15 @@ def execute_downloads(
             task = next(task_iter)
         except StopIteration:
             return False
-        future = pool.submit(execute_task, task, options, console, logger, cancel_event)
+        future = pool.submit(
+            execute_task,
+            task,
+            options,
+            console,
+            logger,
+            cancel_event,
+            run_lasp_limiter,
+        )
         pending[future] = task
         return True
 
