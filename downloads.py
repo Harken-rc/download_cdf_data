@@ -927,7 +927,11 @@ def _download_mms_sdc_with_curl(
         except OSError as exc:
             raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
         if resume_from and post_transfer_size > resume_from and not invalid_resumed_object:
-            if status != 206 or headers is None:
+            if status == 429:
+                # curl --fail does not write the 429 response body. Keep any
+                # progress already appended to a trusted, validator-bound part.
+                pass
+            elif status != 206 or headers is None:
                 invalid_resumed_object = True
             else:
                 try:
@@ -1051,9 +1055,8 @@ def download_from_url(
     part_path = task.temp_path
     max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
     if task.source == "official" and task.mission.lower() == "mms":
-        limiter = lasp_limiter or LaspRequestLimiter(
-            options.lasp_min_request_interval_seconds
-        )
+        if lasp_limiter is None:
+            raise RuntimeError("MMS SDC download requires the shared LASP limiter")
         return _download_mms_sdc_with_curl(
             task,
             url,
@@ -1064,7 +1067,7 @@ def download_from_url(
             logger,
             max_attempts,
             cancel_event,
-            limiter,
+            lasp_limiter,
         )
     for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -1225,9 +1228,13 @@ def execute_downloads(
     summary = DownloadRunSummary(total=len(tasks))
     if not tasks:
         return summary
-    run_lasp_limiter = lasp_limiter or LaspRequestLimiter(
-        options.lasp_min_request_interval_seconds
-    )
+    if lasp_limiter is None and any(
+        task.action == "download"
+        and task.source == "official"
+        and task.mission.lower() == "mms"
+        for task in tasks
+    ):
+        raise RuntimeError("MMS SDC downloads require the shared LASP limiter")
     if options.progress:
         prefix = f"[下载 {label}] " if label else ""
         console.print(f"{prefix}开始: {len(tasks)} 个文件，{options.max_concurrent} 并发，每文件最多尝试 {options.max_retries} 次")
@@ -1251,7 +1258,7 @@ def execute_downloads(
             console,
             logger,
             cancel_event,
-            run_lasp_limiter,
+            lasp_limiter,
         )
         pending[future] = task
         return True

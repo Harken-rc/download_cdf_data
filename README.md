@@ -74,6 +74,7 @@ DOWNLOAD_TREE = {
 - `$time_range` 是包含首尾日期的闭区间。
 - `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
 - `$lasp_min_request_interval_seconds` 限制 LASP 新请求的启动频率，默认 5 秒；它只作用于 MMS SDC (LASP)。
+- downloader 的默认全局并发仍为 5；LASP 的单活动请求限制由独立 limiter 实现，不会降低 CDAWeb、SPDF 或 Cluster official 的并发能力。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
@@ -221,7 +222,7 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 - 一个程序运行内，LASP `file_names/science`、`file_info/science` 和 `public/data` 共享同一个 host 级 limiter：无论全局下载并发设为多少，LASP 同时最多只有一个活动 HTTP 请求。
 - limiter 约束 request start，而不是在请求完成后固定 sleep；若一个文件的传输时间已经超过最小间隔，下一个 LASP 请求可在槽位释放后立即开始。
 - 任一 LASP 请求收到 429 后，会在释放活动请求槽之前发布全局 cooldown。合法 `Retry-After` 支持 delta-seconds 和 HTTP-date；缺失或异常时依次使用 30、60、120、240、300 秒退避，最大保持 300 秒。
-- 429 后提高的请求启动间隔不会因一次成功立即清零；每累计两个成功请求才减半，直至恢复到配置的基础间隔。cooldown 等待使用可取消事件，Ctrl+C 不需要等完整冷却时间。
+- 429 后提高的请求启动间隔和 backoff pressure 都不会因一次成功立即清零；每累计两个成功请求才降低一级，直至恢复到配置的基础状态。cooldown 等待使用可取消事件，Ctrl+C 不需要等完整冷却时间。
 - `cache_remote_listing=True` 时，完全相同且成功的 MMS API URL 会复用响应，避免重复 `file_names`/`file_info` 请求；查询参数和文件选择语义不变。
 - LASP 的每次 Python 重试只启动一个 `curl --disable --retry 0` 进程；失败后保留本次新增的可信 `.part` 进度，下一次从最新断点继续，避免 curl 内部重试回退传输位置。
 - `max_retries` 是每个文件的 Python 总尝试预算；例如设为 5 时最多启动 5 个 curl subprocess，429 会先在当前 LASP source 内冷却重试，耗尽预算后才沿用既有 source fallback。

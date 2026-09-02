@@ -174,11 +174,13 @@ class LaspRequestLimiter:
             )
 
     def record_success(self) -> None:
-        """Recover the request-start interval gradually after stable successes."""
+        """Recover both request interval and 429 pressure after stable successes."""
 
         with self.lock:
-            self.consecutive_429_count = 0
-            if self.current_min_interval <= self.base_min_interval:
+            if (
+                self.current_min_interval <= self.base_min_interval
+                and self.consecutive_429_count == 0
+            ):
                 self.current_min_interval = self.base_min_interval
                 self._successful_requests_since_recovery = 0
                 return
@@ -186,6 +188,7 @@ class LaspRequestLimiter:
             if self._successful_requests_since_recovery < self.recovery_successes_per_step:
                 return
             self.current_min_interval = max(self.base_min_interval, self.current_min_interval / 2.0)
+            self.consecutive_429_count = max(0, self.consecutive_429_count - 1)
             interval_allowed = (
                 self.last_request_start + self.current_min_interval
                 if self.last_request_start is not None

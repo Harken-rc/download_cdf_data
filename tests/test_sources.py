@@ -228,7 +228,10 @@ class SourceFallbackTests(OfflineTestCase):
 class MmsOfficialApiTests(OfflineTestCase):
     def make_adapter(self, root: Path):
         return sources.MmsOfficialSourceAdapter(
-            _make_options(root), ResolveStats(), mock.Mock(spec=logging.Logger)
+            _make_options(root),
+            ResolveStats(),
+            mock.Mock(spec=logging.Logger),
+            LaspRequestLimiter(0),
         )
 
     @staticmethod

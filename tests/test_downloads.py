@@ -87,6 +87,8 @@ class DownloadIntegrityTests(OfflineTestCase):
         return DownloadTask(**{key: value for key, value in values.items() if key in parameters})
 
     def run_download(self, task, options, *, expected_size=None, attempts=None, lasp_limiter=None):
+        if task.source == "official" and task.mission.lower() == "mms" and lasp_limiter is None:
+            lasp_limiter = LaspRequestLimiter(0)
         return download_from_url(
             task,
             task.remote_url,
@@ -635,6 +637,7 @@ class DownloadIntegrityTests(OfflineTestCase):
                     options,
                     mock.Mock(),
                     mock.Mock(spec=logging.Logger),
+                    lasp_limiter=LaspRequestLimiter(0),
                 )
 
         self.assertEqual(2, summary.downloaded)
@@ -904,6 +907,7 @@ class DownloadIntegrityTests(OfflineTestCase):
                     mock.Mock(),
                     mock.Mock(spec=logging.Logger),
                     label="2024-01",
+                    lasp_limiter=LaspRequestLimiter(0),
                 )
 
     def test_untrusted_part_is_removed_before_curl_starts(self) -> None:
@@ -1153,6 +1157,82 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(CDF_PAYLOAD[:10], task.temp_path.read_bytes())
             self.assertEqual(("ETag", '"v1"'), downloads._load_resume_metadata(task.temp_path, task.remote_url))
 
+    def test_429_retry_resumes_from_latest_part_after_global_cooldown(self) -> None:
+        clock = [0.0]
+        waits: list[float] = []
+        starting_sizes: list[int] = []
+        if_range_headers: list[str | None] = []
+
+        def monotonic() -> float:
+            return clock[0]
+
+        def waiter(delay: float, _cancel_event) -> bool:
+            waits.append(delay)
+            clock[0] += delay
+            return False
+
+        limiter = LaspRequestLimiter(0, monotonic=monotonic, waiter=waiter)
+
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            starting_sizes.append(part_path.stat().st_size)
+            if_range_headers.append(
+                args[args.index("--header") + 1] if "--header" in args else None
+            )
+            if len(starting_sizes) == 1:
+                part_path.write_bytes(CDF_PAYLOAD[:18])
+                header_path.write_text(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 22, "CURL_HTTP_CODE:429", "HTTP 429", False
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 206 Partial Content\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD) - 18}\r\n"
+                f"Content-Range: bytes 18-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:206", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=2)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:10])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ):
+                written = self.run_download(
+                    task,
+                    options,
+                    expected_size=len(CDF_PAYLOAD),
+                    lasp_limiter=limiter,
+                )
+
+        self.assertEqual(len(CDF_PAYLOAD), written)
+        self.assertEqual([10, 18], starting_sizes)
+        self.assertEqual(['If-Range: "v1"', 'If-Range: "v1"'], if_range_headers)
+        self.assertEqual([30.0], waits)
+
+    def test_mms_download_rejects_an_unshared_limiter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with self.assertRaisesRegex(RuntimeError, "shared LASP limiter"):
+                download_from_url(
+                    task,
+                    task.remote_url,
+                    len(CDF_PAYLOAD),
+                    task.source,
+                    options,
+                    mock.Mock(),
+                    mock.Mock(spec=logging.Logger),
+                )
+
     def test_python_curl_retry_stops_at_max_attempts(self) -> None:
         retry_counts: list[str] = []
 
@@ -1265,6 +1345,37 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(len(CDF_PAYLOAD), written)
             self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
             which.assert_not_called()
+
+    def test_cdaweb_and_cluster_official_ignore_lasp_cooldown(self) -> None:
+        cases = (
+            ("cdaweb", "mms", Path("cdaweb/data.cdf")),
+            ("official", "cluster", Path("cluster/data.cdf")),
+        )
+        for source, mission, rel_path in cases:
+            with self.subTest(source=source, mission=mission):
+                def callback(handler):
+                    send_response(handler, 200, CDF_PAYLOAD)
+
+                with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+                    root = Path(temp_dir)
+                    options = self.make_options(root)
+                    task = self.make_task(
+                        root,
+                        server.url,
+                        local_path=root / rel_path,
+                        source=source,
+                        mission=mission,
+                    )
+                    limiter = mock.Mock(spec=LaspRequestLimiter)
+                    written = self.run_download(
+                        task,
+                        options,
+                        expected_size=len(CDF_PAYLOAD),
+                        lasp_limiter=limiter,
+                    )
+                self.assertEqual(len(CDF_PAYLOAD), written)
+                limiter.acquire.assert_not_called()
+                limiter.record_429.assert_not_called()
 
     def test_spdf_keeps_the_urllib_backend(self) -> None:
         def callback(handler):

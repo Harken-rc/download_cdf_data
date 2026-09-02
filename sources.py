@@ -405,13 +405,11 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
         options: Options,
         stats: ResolveStats,
         logger: logging.Logger,
-        lasp_limiter: LaspRequestLimiter | None = None,
+        lasp_limiter: LaspRequestLimiter,
         console=None,
     ) -> None:
         super().__init__(options, stats, logger)
-        self.lasp_limiter = lasp_limiter or LaspRequestLimiter(
-            options.lasp_min_request_interval_seconds
-        )
+        self.lasp_limiter = lasp_limiter
         self.console = console
         self._api_cache: dict[str, str] = {}
 
@@ -822,6 +820,8 @@ def adapter_for(
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
     if source == "official" and mission == "mms":
+        if lasp_limiter is None:
+            raise RuntimeError("MMS SDC adapter requires the shared LASP limiter")
         return MmsOfficialSourceAdapter(options, stats, logger, lasp_limiter, console)
     if source == "official" and mission == "cluster":
         return EsaCsaSourceAdapter(options, stats, logger)
@@ -860,7 +860,7 @@ class ResolverSession:
         self.logger = logger
         self.console = console
         self.stats = ResolveStats()
-        self.lasp_limiter = lasp_limiter or LaspRequestLimiter(
+        self.lasp_limiter = lasp_limiter if lasp_limiter is not None else LaspRequestLimiter(
             options.lasp_min_request_interval_seconds
         )
         self._adapters: dict[tuple[str, str], object] = {}

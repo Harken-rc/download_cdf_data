@@ -189,6 +189,14 @@ class LaspLimiterTests(OfflineTestCase):
             limiter.record_success()
         self.assertEqual(5.0, limiter.snapshot().current_min_interval)
 
+    def test_one_success_does_not_reset_429_backoff_pressure(self) -> None:
+        clock = FakeClock()
+        limiter = make_limiter(clock, interval=5)
+        self.assertEqual(30.0, limiter.record_429(None).seconds)
+        limiter.record_success()
+        self.assertEqual(1, limiter.snapshot().consecutive_429_count)
+        self.assertEqual(60.0, limiter.record_429(None).seconds)
+
     def test_cancel_event_interrupts_a_long_cooldown(self) -> None:
         limiter = LaspRequestLimiter(0)
         limiter.record_429("300")

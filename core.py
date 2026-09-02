@@ -445,7 +445,7 @@ def month_bounds(year: str, month: str | None) -> tuple[date, date]:
 
 DEFAULT_TREE_OPTIONS = {
     "source_priority": ["official", "cdaweb", "spdf"],
-    "max_concurrent": 1,
+    "max_concurrent": 5,
     "max_retries": 5,
     "lasp_min_request_interval_seconds": 5,
     "timeout_seconds": 60,

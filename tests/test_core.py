@@ -103,6 +103,7 @@ class DownloadTreeTests(OfflineTestCase):
         options, targets = validate_download_tree(copy.deepcopy(TEST_DOWNLOAD_TREE))
         self.assertEqual("/tmp/data", str(options.download_dir))
         self.assertEqual(("official", "cdaweb", "spdf"), options.source_priority)
+        self.assertEqual(5, options.max_concurrent)
         self.assertEqual(4, len(targets))
         self.assertEqual(
             ("mms", "mms1", "mec", "srvy", "l2", "epht89q"),
