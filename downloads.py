@@ -9,7 +9,9 @@ import logging
 import math
 import random
 import re
+import shutil
 import socket
+import subprocess
 import tarfile
 import threading
 import time
@@ -37,9 +39,14 @@ from core import (
 
 CHUNK_SIZE = 1024 * 1024
 CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+)", re.IGNORECASE)
+CURL_HTTP_CODE_RE = re.compile(r"CURL_HTTP_CODE:(\d{3})")
+HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\S+\s+(\d{3})(?:\s|$)", re.IGNORECASE)
 RETRIABLE_HTTP_CODES = {408, 425, 429}
 ERROR_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "text/xml")
 CDF_MAGICS = {bytes.fromhex("cdf30001"), bytes.fromhex("cdf26002"), bytes.fromhex("0000ffff")}
+CURL_LOCAL_ERROR_CODES = {23, 26, 27, 37}
+CURL_PERMANENT_ERROR_CODES = {1, 2, 3, 4, 43, 47, 48, 58, 59, 60, 77, 90, 91, 98, 100}
+CURL_RESUME_ERROR_CODES = {33, 36}
 
 
 class DownloadError(RuntimeError):
@@ -515,6 +522,466 @@ def _load_resume_metadata(part_path: Path, url: str) -> tuple[str, str] | None:
         return None
 
 
+def _curl_header_path(part_path: Path) -> Path:
+    return part_path.with_name(part_path.name + ".headers.tmp")
+
+
+def _parse_curl_header_blocks(raw_headers: str) -> list[tuple[int, dict[str, str]]]:
+    """Parse curl --dump-header output into individual HTTP response blocks."""
+
+    blocks: list[tuple[int, dict[str, str]]] = []
+    status: int | None = None
+    headers: dict[str, str] = {}
+    last_name: str | None = None
+
+    def finish_block() -> None:
+        nonlocal status, headers, last_name
+        if status is not None:
+            blocks.append((status, headers))
+        status = None
+        headers = {}
+        last_name = None
+
+    for raw_line in raw_headers.splitlines():
+        line = raw_line.rstrip("\r")
+        match = HTTP_STATUS_LINE_RE.match(line)
+        if match:
+            finish_block()
+            status = int(match.group(1))
+            continue
+        if status is None:
+            continue
+        if not line:
+            finish_block()
+            continue
+        if line[:1].isspace() and last_name is not None:
+            headers[last_name] = f"{headers[last_name]} {line.strip()}"
+            continue
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        last_name = name.strip().lower()
+        headers[last_name] = value.strip()
+
+    finish_block()
+    return blocks
+
+
+def _curl_http_code(stdout: str) -> int | None:
+    matches = CURL_HTTP_CODE_RE.findall(stdout)
+    if not matches:
+        return None
+    value = int(matches[-1])
+    return value or None
+
+
+def _select_final_curl_header_block(
+    blocks: list[tuple[int, dict[str, str]]],
+    final_http_code: int | None,
+) -> tuple[int, dict[str, str]] | None:
+    if final_http_code is not None:
+        for block in reversed(blocks):
+            if 100 <= block[0] < 200:
+                continue
+            return block if block[0] == final_http_code else None
+        return None
+    # curl can be terminated before --write-out runs. Only the last actual data
+    # response is eligible; redirect and informational validators are ignored.
+    for block in reversed(blocks):
+        if 100 <= block[0] < 200:
+            continue
+        return block if block[0] in {200, 206} else None
+    return None
+
+
+def _curl_response_validator(headers: dict[str, str]) -> tuple[str, str] | None:
+    etag = headers.get("etag")
+    if etag and not etag.lstrip().startswith("W/"):
+        return "ETag", etag.strip()
+    last_modified = headers.get("last-modified")
+    if last_modified:
+        return "Last-Modified", last_modified.strip()
+    return None
+
+
+def _curl_header_length(headers: dict[str, str], name: str) -> int | None:
+    raw = headers.get(name.lower())
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise PermanentDownloadError(f"无效 {name}: {raw!r}") from exc
+    if value < 0:
+        raise PermanentDownloadError(f"无效 {name}: {raw!r}")
+    return value
+
+
+def _prepare_curl_response(
+    status: int,
+    headers: dict[str, str],
+    resume_from: int,
+    expected_size: int | None,
+    resume_validator: tuple[str, str] | None,
+    file_name: str,
+) -> int | None:
+    content_type = headers.get("content-type", "").lower()
+    lower_name = file_name.lower()
+    expected_document = (
+        ("text/html" in content_type and lower_name.endswith((".html", ".htm")))
+        or ("application/json" in content_type and lower_name.endswith(".json"))
+        or (
+            any(marker in content_type for marker in ("application/xml", "text/xml"))
+            and lower_name.endswith(".xml")
+        )
+    )
+    if any(marker in content_type for marker in ERROR_CONTENT_TYPES) and not expected_document:
+        raise PermanentDownloadError(f"服务器返回错误文档 Content-Type={content_type}")
+
+    response_length = _curl_header_length(headers, "Content-Length")
+    if resume_from:
+        if status == 200:
+            raise RestartDownloadError("Range 请求收到 HTTP 200，必须从头下载")
+        if status == 416:
+            raise RestartDownloadError("HTTP 416，断点无效")
+        if status != 206:
+            raise PermanentDownloadError(f"Range 请求收到异常 HTTP {status}")
+        response_validator = _curl_response_validator(headers)
+        if resume_validator is None or response_validator != resume_validator:
+            raise RestartDownloadError(
+                f"续传校验标识不一致: expected={resume_validator!r}, response={response_validator!r}"
+            )
+        start, end, total = _parse_content_range(headers.get("content-range"))
+        if start != resume_from or end != total - 1:
+            raise PermanentDownloadError(
+                f"Content-Range 与断点不一致: 请求 {resume_from}，响应 {start}-{end}/{total}"
+            )
+        segment_length = end - start + 1
+        if response_length is not None and response_length != segment_length:
+            raise PermanentDownloadError(
+                f"Content-Length 与 Content-Range 不一致: {response_length} != {segment_length}"
+            )
+        if expected_size is not None and total != expected_size:
+            raise RestartDownloadError(f"续传总大小已变化: listing={expected_size}, response={total}")
+        return total
+
+    if status != 200:
+        raise PermanentDownloadError(f"未请求 Range 却收到 HTTP {status}")
+    if expected_size is not None and response_length is not None and response_length != expected_size:
+        raise PermanentDownloadError(
+            f"目录大小与响应 Content-Length 不一致: {expected_size} != {response_length}"
+        )
+    return response_length if response_length is not None else expected_size
+
+
+def _curl_error(returncode: int, http_status: int | None, stderr: str) -> DownloadError:
+    detail = " ".join(stderr.strip().split())[-1000:]
+    suffix = f": {detail}" if detail else ""
+    if returncode == 22 and http_status is not None:
+        if http_status in RETRIABLE_HTTP_CODES or 500 <= http_status < 600:
+            return TransientDownloadError(f"HTTP {http_status}{suffix}")
+        return PermanentDownloadError(f"HTTP {http_status}{suffix}")
+    if returncode in CURL_LOCAL_ERROR_CODES:
+        return LocalFileError(f"curl 本地错误 {returncode}{suffix}")
+    if returncode in CURL_PERMANENT_ERROR_CODES:
+        return PermanentDownloadError(f"curl 退出码 {returncode}{suffix}")
+    return TransientDownloadError(f"curl 退出码 {returncode}{suffix}")
+
+
+def _stop_curl_process(process: subprocess.Popen[str]) -> tuple[str, str]:
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        return process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        return process.communicate()
+
+
+def _run_curl_process(
+    args: list[str],
+    cancel_event: threading.Event | None,
+) -> tuple[int, str, str, bool]:
+    try:
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            shell=False,
+        )
+    except OSError as exc:
+        raise LocalFileError(f"无法启动系统 curl: {exc}") from exc
+
+    interrupted = False
+    stdout = stderr = ""
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            interrupted = True
+            stdout, stderr = _stop_curl_process(process)
+            break
+        try:
+            stdout, stderr = process.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except KeyboardInterrupt:
+            interrupted = True
+            stdout, stderr = _stop_curl_process(process)
+            break
+    return process.returncode if process.returncode is not None else -1, stdout or "", stderr or "", interrupted
+
+
+def _read_curl_header_blocks(header_path: Path) -> list[tuple[int, dict[str, str]]]:
+    try:
+        raw_headers = header_path.read_text(encoding="iso-8859-1")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise LocalFileError(f"无法读取 curl 响应头 {header_path}: {exc}") from exc
+    return _parse_curl_header_blocks(raw_headers)
+
+
+def _save_curl_resume_metadata(
+    part_path: Path,
+    url: str,
+    status: int | None,
+    headers: dict[str, str] | None,
+    resume_validator: tuple[str, str] | None,
+) -> None:
+    if status not in {200, 206} or headers is None:
+        return
+    try:
+        if not part_path.is_file() or part_path.stat().st_size <= 0:
+            return
+    except OSError as exc:
+        raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
+    response_validator = _curl_response_validator(headers)
+    if response_validator is None:
+        return
+    if status == 206 and response_validator != resume_validator:
+        return
+    if status == 200 and resume_validator is not None:
+        return
+    _write_resume_metadata(part_path, url, *response_validator)
+
+
+def _commit_curl_part(
+    task: DownloadTask,
+    expected_size: int | None,
+    cancel_event: threading.Event | None,
+) -> int:
+    if task.local_path.exists() and size_matches(task.local_path, expected_size):
+        return 0
+    if cancel_event is not None and cancel_event.is_set():
+        raise KeyboardInterrupt
+    try:
+        task.temp_path.replace(task.local_path)
+        _remove_resume_metadata(task.temp_path)
+        return task.local_path.stat().st_size
+    except OSError as exc:
+        raise LocalFileError(f"无法提交下载文件 {task.local_path}: {exc}") from exc
+
+
+def _download_mms_sdc_with_curl(
+    task: DownloadTask,
+    url: str,
+    expected_size: int | None,
+    source: str,
+    options: Options,
+    logger: logging.Logger,
+    max_attempts: int,
+    cancel_event: threading.Event | None,
+) -> int:
+    curl_path = shutil.which("curl")
+    if curl_path is None:
+        raise LocalFileError("MMS SDC (LASP) 文件传输需要系统 curl，但当前 PATH 中未找到 curl")
+
+    part_path = task.temp_path
+    header_path = _curl_header_path(part_path)
+    controlled_restart_used = False
+
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise KeyboardInterrupt
+        resume_validator: tuple[str, str] | None = None
+        try:
+            part_exists = part_path.exists()
+            part_size = part_path.stat().st_size if part_exists else 0
+        except OSError as exc:
+            raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
+
+        if options.resume and part_exists and part_size > 0:
+            resume_validator = _load_resume_metadata(part_path, url)
+            resume_from = part_size if resume_validator is not None else 0
+        else:
+            resume_from = 0
+            if not part_exists:
+                _remove_resume_metadata(part_path)
+            elif part_size <= 0 or not options.resume:
+                _unlink_part(part_path)
+
+        if expected_size is not None and resume_from > expected_size:
+            _unlink_part(part_path)
+            resume_from = 0
+            resume_validator = None
+        if expected_size is not None and resume_from == expected_size and resume_from > 0:
+            if validate_data_file(part_path):
+                return _commit_curl_part(task, expected_size, cancel_event)
+            _unlink_part(part_path)
+            resume_from = 0
+            resume_validator = None
+
+        _remove_path(header_path, "curl 临时响应头")
+        curl_retry_count = max(0, max_attempts - 1 - int(controlled_restart_used))
+        args = [
+            curl_path,
+            "--location",
+            "--fail",
+            "--continue-at",
+            "-",
+            "--connect-timeout",
+            str(options.timeout_seconds),
+            "--retry",
+            str(curl_retry_count),
+            "--speed-limit",
+            "20480",
+            "--speed-time",
+            "120",
+            "--silent",
+            "--show-error",
+            "--dump-header",
+            str(header_path),
+            "--output",
+            str(part_path),
+            "--write-out",
+            "\nCURL_HTTP_CODE:%{http_code}\n",
+        ]
+        if resume_from:
+            args.extend(("--header", f"If-Range: {resume_validator[1]}"))
+        args.append(url)
+
+        returncode, stdout, stderr, interrupted = _run_curl_process(args, cancel_event)
+        blocks = _read_curl_header_blocks(header_path)
+        final_http_code = _curl_http_code(stdout)
+        final_block = _select_final_curl_header_block(blocks, final_http_code)
+        status = final_block[0] if final_block is not None else final_http_code
+        headers = final_block[1] if final_block is not None else None
+        _remove_path(header_path, "curl 临时响应头")
+
+        response_validator = _curl_response_validator(headers) if headers is not None else None
+        invalid_resumed_object = bool(
+            resume_from
+            and (
+                status == 200
+                or (status == 206 and response_validator != resume_validator)
+            )
+        )
+        resume_validation_error: DownloadError | None = None
+        try:
+            post_transfer_size = part_path.stat().st_size if part_path.exists() else 0
+        except OSError as exc:
+            raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
+        if resume_from and post_transfer_size > resume_from and not invalid_resumed_object:
+            if status != 206 or headers is None:
+                invalid_resumed_object = True
+            else:
+                try:
+                    _prepare_curl_response(
+                        status,
+                        headers,
+                        resume_from,
+                        expected_size,
+                        resume_validator,
+                        task.file_name,
+                    )
+                except DownloadError as exc:
+                    resume_validation_error = exc
+        if interrupted:
+            if invalid_resumed_object or resume_validation_error is not None:
+                _unlink_part(part_path)
+            else:
+                _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
+            raise KeyboardInterrupt
+
+        restart_reason: str | None = None
+        if resume_from and status == 416:
+            restart_reason = "HTTP 416，断点无效"
+        elif resume_from and returncode in CURL_RESUME_ERROR_CODES:
+            restart_reason = f"curl 续传失败，退出码 {returncode}"
+        elif resume_from and status == 200:
+            restart_reason = "Range 请求收到 HTTP 200，必须从头下载"
+        elif invalid_resumed_object:
+            restart_reason = (
+                f"续传校验标识不一致: expected={resume_validator!r}, response={response_validator!r}"
+            )
+        elif resume_validation_error is not None:
+            restart_reason = str(resume_validation_error)
+
+        if restart_reason is not None:
+            _unlink_part(part_path)
+            if not controlled_restart_used and max_attempts >= 2:
+                controlled_restart_used = True
+                logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, restart_reason)
+                continue
+            raise TransientDownloadError(f"{restart_reason}，已清理 .part")
+
+        if returncode != 0:
+            _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
+            raise _curl_error(returncode, status, stderr)
+
+        if final_block is None or status is None or headers is None:
+            raise PermanentDownloadError("curl 未返回可解析的最终 HTTP 响应头")
+        try:
+            total_size = _prepare_curl_response(
+                status,
+                headers,
+                resume_from,
+                expected_size,
+                resume_validator,
+                task.file_name,
+            )
+        except RestartDownloadError as exc:
+            _unlink_part(part_path)
+            if not controlled_restart_used and max_attempts >= 2:
+                controlled_restart_used = True
+                logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, exc)
+                continue
+            raise TransientDownloadError(f"{exc}，已清理 .part") from exc
+        except PermanentDownloadError as exc:
+            if resume_from:
+                _unlink_part(part_path)
+                if not controlled_restart_used and max_attempts >= 2:
+                    controlled_restart_used = True
+                    logger.warning("curl resume restart source=%s file=%s error=%s", source, task.file_name, exc)
+                    continue
+            raise
+
+        try:
+            actual_size = part_path.stat().st_size
+        except OSError as exc:
+            raise LocalFileError(f"无法检查临时文件 {part_path}: {exc}") from exc
+        if total_size is not None and actual_size != total_size:
+            _save_curl_resume_metadata(part_path, url, status, headers, resume_validator)
+            raise TransientDownloadError(f"大小校验失败: 本地 {actual_size} bytes, 远程 {total_size} bytes")
+        if not validate_data_file(part_path, deep=total_size is None):
+            _unlink_part(part_path)
+            if resume_from and not controlled_restart_used and max_attempts >= 2:
+                controlled_restart_used = True
+                logger.warning("curl resume restart source=%s file=%s error=续传后文件结构校验失败", source, task.file_name)
+                continue
+            if resume_from:
+                raise TransientDownloadError(f"续传后文件结构校验失败，已清理断点: {task.file_name}")
+            raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
+        return _commit_curl_part(task, expected_size, cancel_event)
+
+
 def download_from_url(
     task: DownloadTask,
     url: str,
@@ -538,6 +1005,17 @@ def download_from_url(
 
     part_path = task.temp_path
     max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
+    if task.source == "official" and task.mission.lower() == "mms":
+        return _download_mms_sdc_with_curl(
+            task,
+            url,
+            expected_size,
+            source,
+            options,
+            logger,
+            max_attempts,
+            cancel_event,
+        )
     for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
             raise KeyboardInterrupt

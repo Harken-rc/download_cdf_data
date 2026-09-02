@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import inspect
 import logging
+import shutil
+import subprocess
 import tempfile
+import threading
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -47,11 +51,19 @@ class DownloadIntegrityTests(OfflineTestCase):
         )
         return validate_options(raw)
 
-    def make_task(self, root: Path, url: str, *, local_path: Path | None = None):
+    def make_task(
+        self,
+        root: Path,
+        url: str,
+        *,
+        local_path: Path | None = None,
+        source: str = "cdaweb",
+        mission: str = "mms",
+    ):
         local_path = local_path or root / "mms" / "mms1" / "data.cdf"
         values = {
-            "source": "cdaweb",
-            "mission": "mms",
+            "source": source,
+            "mission": mission,
             "spacecraft": "mms1",
             "user_path": "mms/mms1/fpi/brst/l2/2024/01",
             "resolved_remote_dir": url.rsplit("/", 1)[0] + "/",
@@ -75,7 +87,7 @@ class DownloadIntegrityTests(OfflineTestCase):
             task,
             task.remote_url,
             expected_size,
-            "cdaweb",
+            task.source,
             options,
             mock.Mock(),
             mock.Mock(spec=logging.Logger),
@@ -638,3 +650,440 @@ class DownloadIntegrityTests(OfflineTestCase):
             with self.subTest(value=value):
                 self.assertGreaterEqual(downloads.retry_wait(1, value), 0)
 
+    def test_curl_header_parser_uses_only_the_final_response_block(self) -> None:
+        raw_headers = (
+            "HTTP/1.1 200 Connection established\r\n"
+            'ETag: "proxy"\r\n\r\n'
+            "HTTP/1.1 302 Found\r\n"
+            'ETag: "redirect"\r\n'
+            "Location: /data.cdf\r\n\r\n"
+            "HTTP/1.1 103 Early Hints\r\n"
+            'ETag: "early"\r\n\r\n'
+            "HTTP/2 200 OK\r\n"
+            'ETag: "final"\r\n'
+            f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n"
+        )
+        blocks = downloads._parse_curl_header_blocks(raw_headers)
+        final_block = downloads._select_final_curl_header_block(blocks, 200)
+
+        self.assertIsNotNone(final_block)
+        self.assertEqual(200, final_block[0])
+        self.assertEqual(("ETag", '"final"'), downloads._curl_response_validator(final_block[1]))
+
+    def test_curl_header_parser_does_not_fall_back_to_an_earlier_success(self) -> None:
+        raw_headers = (
+            "HTTP/1.1 200 OK\r\n"
+            'ETag: "old-success"\r\n\r\n'
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            'ETag: "error-response"\r\n\r\n'
+        )
+        blocks = downloads._parse_curl_header_blocks(raw_headers)
+        final_block = downloads._select_final_curl_header_block(blocks, 503)
+
+        self.assertIsNotNone(final_block)
+        self.assertEqual(503, final_block[0])
+        self.assertEqual("\"error-response\"", final_block[1]["etag"])
+        self.assertIsNone(downloads._select_final_curl_header_block(blocks, 200))
+
+    def test_mms_official_uses_curl_with_required_arguments_and_retry_count(self) -> None:
+        captured: list[str] = []
+
+        def fake_run(args, _cancel_event):
+            captured.extend(args)
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 200 OK\r\n"
+                'ETag: "final"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD)}\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "\nCURL_HTTP_CODE:200\n", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=5)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ):
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertEqual(len(CDF_PAYLOAD), written)
+        self.assertEqual("/usr/bin/curl", captured[0])
+        for option in (
+            "--location",
+            "--fail",
+            "--continue-at",
+            "--connect-timeout",
+            "--retry",
+            "--speed-limit",
+            "--speed-time",
+        ):
+            self.assertIn(option, captured)
+        self.assertEqual("4", captured[captured.index("--retry") + 1])
+        self.assertEqual("20480", captured[captured.index("--speed-limit") + 1])
+        self.assertEqual("120", captured[captured.index("--speed-time") + 1])
+        self.assertNotIn("--user-agent", captured)
+        self.assertNotIn("--http1.1", captured)
+
+    def test_curl_process_uses_argument_list_and_terminates_when_cancelled(self) -> None:
+        cancel_event = threading.Event()
+
+        class FakeProcess:
+            def __init__(self):
+                self.returncode = None
+                self.terminated = False
+
+            def communicate(self, timeout=None):
+                if not self.terminated:
+                    cancel_event.set()
+                    raise subprocess.TimeoutExpired(["curl"], timeout)
+                return "", "cancelled"
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        process = FakeProcess()
+        with mock.patch.object(downloads.subprocess, "Popen", return_value=process) as popen:
+            returncode, _stdout, _stderr, interrupted = downloads._run_curl_process(
+                ["/usr/bin/curl", "https://example.invalid/data.cdf"], cancel_event
+            )
+
+        positional, keyword = popen.call_args
+        self.assertIsInstance(positional[0], list)
+        self.assertIs(False, keyword["shell"])
+        self.assertTrue(process.terminated)
+        self.assertTrue(interrupted)
+        self.assertEqual(-15, returncode)
+
+    def test_curl_process_is_killed_if_terminate_does_not_finish(self) -> None:
+        class StubbornProcess:
+            def __init__(self):
+                self.returncode = None
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            def communicate(self, timeout=None):
+                if not self.killed:
+                    raise subprocess.TimeoutExpired(["curl"], timeout)
+                return "", "killed"
+
+        process = StubbornProcess()
+        stdout, stderr = downloads._stop_curl_process(process)
+
+        self.assertTrue(process.terminated)
+        self.assertTrue(process.killed)
+        self.assertEqual(("", "killed"), (stdout, stderr))
+
+    def test_missing_system_curl_is_a_local_error_and_preserves_part(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:8])
+
+            with mock.patch.object(downloads.shutil, "which", return_value=None), self.assertRaises(
+                LocalFileError
+            ) as caught:
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(
+                "MMS SDC (LASP) 文件传输需要系统 curl，但当前 PATH 中未找到 curl",
+                str(caught.exception),
+            )
+            self.assertEqual(CDF_PAYLOAD[:8], task.temp_path.read_bytes())
+
+    def test_missing_system_curl_does_not_request_source_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+
+            with mock.patch.object(downloads.shutil, "which", return_value=None), self.assertRaises(
+                LocalFileError
+            ):
+                execute_downloads(
+                    [task],
+                    options,
+                    mock.Mock(),
+                    mock.Mock(spec=logging.Logger),
+                    label="2024-01",
+                )
+
+    def test_untrusted_part_is_removed_before_curl_starts(self) -> None:
+        part_existed_when_curl_started = True
+        captured: list[str] = []
+
+        def fake_run(args, _cancel_event):
+            nonlocal part_existed_when_curl_started
+            captured.extend(args)
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            part_existed_when_curl_started = part_path.exists()
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 200 OK\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:200", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            task.temp_path.parent.mkdir(parents=True)
+            task.temp_path.write_bytes(CDF_PAYLOAD[:8])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ):
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertFalse(part_existed_when_curl_started)
+        self.assertNotIn("--header", captured)
+
+    def test_redirect_validator_is_not_written_to_part_metadata(self) -> None:
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            part_path.write_bytes(CDF_PAYLOAD[:16])
+            header_path.write_text(
+                "HTTP/1.1 302 Found\r\n"
+                'ETag: "redirect"\r\n'
+                "Location: /final.cdf\r\n\r\n"
+                "HTTP/1.1 200 OK\r\n"
+                'ETag: "final"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 18, "CURL_HTTP_CODE:200", "partial transfer", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/start", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), self.assertRaises(TransientDownloadError):
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            metadata = downloads._load_resume_metadata(task.temp_path, task.remote_url)
+            self.assertEqual(("ETag", '"final"'), metadata)
+            self.assertEqual(CDF_PAYLOAD[:16], task.temp_path.read_bytes())
+
+    def test_curl_interrupt_preserves_a_valid_resumable_part(self) -> None:
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            part_path.write_bytes(CDF_PAYLOAD[:16])
+            header_path.write_text(
+                "HTTP/1.1 206 Partial Content\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Range: bytes 8-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return -15, "", "", True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:8])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), self.assertRaises(KeyboardInterrupt):
+                self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(CDF_PAYLOAD[:16], task.temp_path.read_bytes())
+            self.assertEqual(("ETag", '"v1"'), downloads._load_resume_metadata(task.temp_path, task.remote_url))
+
+    def test_curl_416_restarts_only_once_with_remaining_retry_budget(self) -> None:
+        retry_counts: list[str] = []
+        resume_headers: list[bool] = []
+
+        def fake_run(args, _cancel_event):
+            retry_counts.append(args[args.index("--retry") + 1])
+            resume_headers.append("--header" in args)
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            if len(retry_counts) == 1:
+                header_path.write_text(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+                    encoding="iso-8859-1",
+                )
+                return 22, "CURL_HTTP_CODE:416", "HTTP 416", False
+            part_path.write_bytes(CDF_PAYLOAD)
+            header_path.write_text(
+                "HTTP/1.1 200 OK\r\n"
+                'ETag: "v1"\r\n'
+                f"Content-Length: {len(CDF_PAYLOAD)}\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:200", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root, retries=3)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:8])
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ):
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+        self.assertEqual(len(CDF_PAYLOAD), written)
+        self.assertEqual(["2", "1"], retry_counts)
+        self.assertEqual([True, False], resume_headers)
+
+    def test_curl_nonzero_exit_codes_map_to_existing_error_types(self) -> None:
+        self.assertIsInstance(downloads._curl_error(22, 429, ""), TransientDownloadError)
+        self.assertIsInstance(downloads._curl_error(22, 503, ""), TransientDownloadError)
+        self.assertIsInstance(downloads._curl_error(28, None, "timeout"), TransientDownloadError)
+        self.assertIsInstance(downloads._curl_error(22, 404, ""), downloads.PermanentDownloadError)
+        self.assertIsInstance(downloads._curl_error(3, None, "bad URL"), downloads.PermanentDownloadError)
+        self.assertIsInstance(downloads._curl_error(23, None, "write failed"), LocalFileError)
+
+    def test_complete_existing_cdf_does_not_require_or_start_curl(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            task.local_path.parent.mkdir(parents=True)
+            task.local_path.write_bytes(CDF_PAYLOAD)
+            with mock.patch.object(downloads.shutil, "which") as which:
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(0, written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            which.assert_not_called()
+
+    def test_cluster_official_keeps_the_urllib_backend(self) -> None:
+        def callback(handler):
+            send_response(handler, 200, CDF_PAYLOAD)
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(
+                root,
+                server.url,
+                local_path=root / "cluster" / "data.cdf",
+                source="official",
+                mission="cluster",
+            )
+            with mock.patch.object(downloads.shutil, "which") as which:
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(len(CDF_PAYLOAD), written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            which.assert_not_called()
+
+    def test_spdf_keeps_the_urllib_backend(self) -> None:
+        def callback(handler):
+            send_response(handler, 200, CDF_PAYLOAD)
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, server.url, source="spdf")
+            with mock.patch.object(downloads.shutil, "which") as which:
+                written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(len(CDF_PAYLOAD), written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            which.assert_not_called()
+
+    def test_curl_success_with_invalid_cdf_is_not_committed(self) -> None:
+        def fake_run(args, _cancel_event):
+            part_path = Path(args[args.index("--output") + 1])
+            header_path = Path(args[args.index("--dump-header") + 1])
+            part_path.write_bytes(b"bad!")
+            header_path.write_text(
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n",
+                encoding="iso-8859-1",
+            )
+            return 0, "CURL_HTTP_CODE:200", "", False
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, "https://lasp.example/data.cdf", source="official")
+            with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
+                downloads, "_run_curl_process", side_effect=fake_run
+            ), self.assertRaises(downloads.PermanentDownloadError):
+                self.run_download(task, options, expected_size=4)
+
+            self.assertFalse(task.local_path.exists())
+            self.assertFalse(task.temp_path.exists())
+
+    @unittest.skipUnless(shutil.which("curl"), "system curl is required for the loopback integration test")
+    def test_system_curl_downloads_a_fresh_file_against_loopback_server(self) -> None:
+        def callback(handler):
+            self.assertIsNone(handler.headers.get("Range"))
+            self.assertIsNone(handler.headers.get("If-Range"))
+            send_response(handler, 200, CDF_PAYLOAD, extra_headers={"ETag": '"v1"'})
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, server.url, source="official")
+
+            written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(len(CDF_PAYLOAD), written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            self.assertFalse(task.temp_path.exists())
+
+    @unittest.skipUnless(shutil.which("curl"), "system curl is required for the loopback integration test")
+    def test_system_curl_resumes_from_part_against_loopback_server(self) -> None:
+        requests: list[tuple[str | None, str | None]] = []
+
+        def callback(handler):
+            range_header = handler.headers.get("Range")
+            requests.append((range_header, handler.headers.get("If-Range")))
+            self.assertEqual("bytes=8-", range_header)
+            send_response(
+                handler,
+                206,
+                CDF_PAYLOAD[8:],
+                extra_headers={
+                    "Content-Range": f"bytes 8-{len(CDF_PAYLOAD) - 1}/{len(CDF_PAYLOAD)}",
+                    "ETag": '"v1"',
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            root = Path(temp_dir)
+            options = self.make_options(root)
+            task = self.make_task(root, server.url, source="official")
+            self.write_resumable_part(task, CDF_PAYLOAD[:8])
+
+            written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
+
+            self.assertEqual(len(CDF_PAYLOAD), written)
+            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
+            self.assertFalse(task.temp_path.exists())
+            self.assertFalse(downloads._resume_metadata_path(task.temp_path).exists())
+            self.assertEqual([("bytes=8-", '"v1"')], requests)
