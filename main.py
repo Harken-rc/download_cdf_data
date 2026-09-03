@@ -28,6 +28,7 @@ from downloads import (
     execute_downloads,
     plan_lasp_batches,
 )
+from lasp_limiter import LASP_MAX_CONCURRENT_REQUESTS
 from sources import ResolverSession, resolve_targets
 
 
@@ -79,6 +80,7 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     mission = next(iter(missions)) if len(missions) == 1 else None
     console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
+    console.print(f"  MMS LASP individual 最大活动传输: {LASP_MAX_CONCURRENT_REQUESTS}")
     console.print(f"  LASP 请求启动最小间隔: {options.lasp_min_request_interval_seconds:g}s")
     if options.lasp_batch_enabled:
         console.print(

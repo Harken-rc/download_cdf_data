@@ -12,7 +12,7 @@ import downloads
 import sources
 from core import DEFAULT_TREE_OPTIONS, DownloadTask, ResolveStats, validate_options
 from downloads import TransientDownloadError, download_from_url
-from lasp_limiter import LaspRequestLimiter, parse_retry_after
+from lasp_limiter import LASP_MAX_CONCURRENT_REQUESTS, LaspRequestLimiter, parse_retry_after
 from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
 
@@ -94,39 +94,62 @@ def make_task(root: Path, url: str, *, source: str = "official", mission: str = 
 
 
 class LaspLimiterTests(OfflineTestCase):
-    def test_lasp_active_request_count_never_exceeds_one(self) -> None:
+    def test_lasp_concurrency_hard_limit_cannot_be_configured_above_four(self) -> None:
+        with self.assertRaises(ValueError):
+            LaspRequestLimiter(0, max_active_requests=5)
+
+    def test_lasp_allows_four_active_requests_and_blocks_the_fifth(self) -> None:
         limiter = LaspRequestLimiter(0)
-        first_entered = threading.Event()
-        release_first = threading.Event()
-        second_entered = threading.Event()
+        four_entered = threading.Event()
+        release_active = threading.Event()
+        entered: list[int] = []
         active_counts: list[int] = []
+        state_lock = threading.Lock()
 
-        def first() -> None:
+        def worker(index: int) -> None:
             limiter.acquire()
-            active_counts.append(limiter.snapshot().active_requests)
-            first_entered.set()
-            release_first.wait(2)
+            with state_lock:
+                entered.append(index)
+                active_counts.append(limiter.snapshot().active_requests)
+                if len(entered) == LASP_MAX_CONCURRENT_REQUESTS:
+                    four_entered.set()
+            release_active.wait(2)
             limiter.release()
 
-        def second() -> None:
-            limiter.acquire()
-            active_counts.append(limiter.snapshot().active_requests)
-            second_entered.set()
-            limiter.release()
-
-        thread_a = threading.Thread(target=first)
-        thread_b = threading.Thread(target=second)
-        thread_a.start()
-        self.assertTrue(first_entered.wait(1))
-        thread_b.start()
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(5)]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(four_entered.wait(1))
         time.sleep(0.05)
-        self.assertFalse(second_entered.is_set())
-        self.assertEqual(1, limiter.snapshot().active_requests)
-        release_first.set()
-        thread_a.join(1)
-        thread_b.join(1)
-        self.assertTrue(second_entered.is_set())
-        self.assertEqual([1, 1], active_counts)
+        self.assertEqual(4, len(entered))
+        self.assertEqual(4, limiter.snapshot().active_requests)
+        release_active.set()
+        for thread in threads:
+            thread.join(1)
+        self.assertEqual(5, len(entered))
+        self.assertLessEqual(max(active_counts), LASP_MAX_CONCURRENT_REQUESTS)
+
+    def test_concurrent_workers_share_one_atomic_request_start_schedule(self) -> None:
+        interval = 0.03
+        limiter = LaspRequestLimiter(interval)
+        starts: list[float] = []
+        starts_lock = threading.Lock()
+
+        def worker() -> None:
+            limiter.acquire()
+            with starts_lock:
+                starts.append(time.monotonic())
+            limiter.release()
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(1)
+
+        ordered = sorted(starts)
+        self.assertEqual(4, len(ordered))
+        self.assertTrue(all(right - left >= 0.02 for left, right in zip(ordered, ordered[1:])))
 
     def test_request_start_interval_and_long_request_behavior(self) -> None:
         clock = FakeClock()
@@ -156,8 +179,36 @@ class LaspLimiterTests(OfflineTestCase):
         self.assertEqual(30.0, limiter.snapshot().last_request_start)
         limiter.release()
 
+    def test_429_keeps_existing_transfers_but_blocks_every_new_start(self) -> None:
+        clock = FakeClock()
+        limiter = make_limiter(clock, interval=0)
+        limiter.acquire()
+        limiter.acquire()
+        self.assertEqual(2, limiter.snapshot().active_requests)
+
+        limiter.record_429("30")
+        limiter.release()
+        self.assertEqual(1, limiter.snapshot().active_requests)
+
+        limiter.acquire()
+        self.assertEqual([30.0], clock.waits)
+        self.assertEqual(2, limiter.snapshot().active_requests)
+        limiter.release()
+        limiter.release()
+
     def test_retry_after_delta_seconds(self) -> None:
         self.assertEqual(120.0, parse_retry_after("120"))
+
+    def test_retry_after_overrides_the_shorter_local_fallback(self) -> None:
+        clock = FakeClock()
+        limiter = make_limiter(clock, interval=0)
+        cooldown = limiter.record_429("120")
+        self.assertTrue(cooldown.used_retry_after)
+        self.assertEqual(120.0, cooldown.seconds)
+
+        limiter.acquire()
+        self.assertEqual([120.0], clock.waits)
+        limiter.release()
 
     def test_retry_after_http_date_and_expired_date(self) -> None:
         now = datetime(2026, 9, 2, 12, 58, tzinfo=timezone.utc)

@@ -39,7 +39,8 @@ from core import (
     logical_base_name,
     parse_version,
 )
-from lasp_limiter import LASP_HOST, LaspRequestLimiter
+from lasp_limiter import LASP_HOST, LASP_MAX_CONCURRENT_REQUESTS, LaspRequestLimiter
+from lasp_progress import LaspProgressRenderer, LaspProgressTracker
 
 
 CHUNK_SIZE = 1024 * 1024
@@ -1211,6 +1212,7 @@ def _download_mms_sdc_with_curl(
     max_attempts: int,
     cancel_event: threading.Event | None,
     lasp_limiter: LaspRequestLimiter,
+    progress_tracker: LaspProgressTracker | None = None,
 ) -> int:
     curl_path = shutil.which("curl")
     if curl_path is None:
@@ -1290,7 +1292,11 @@ def _download_mms_sdc_with_curl(
         args.append(url)
 
         cooldown = None
+        if progress_tracker is not None:
+            progress_tracker.waiting_for_limiter(task, attempt, max_attempts)
         lasp_limiter.acquire(cancel_event)
+        if progress_tracker is not None:
+            progress_tracker.start_transfer(task, attempt, max_attempts)
         try:
             returncode, stdout, stderr, interrupted = _run_curl_process(args, cancel_event)
             blocks = _read_curl_header_blocks(header_path)
@@ -1301,9 +1307,15 @@ def _download_mms_sdc_with_curl(
             if status == 429:
                 retry_after_value = headers.get("retry-after") if headers is not None else None
                 cooldown = lasp_limiter.record_429(retry_after_value)
+                if progress_tracker is not None:
+                    progress_tracker.cooldown(task, cooldown.seconds)
         finally:
-            lasp_limiter.release()
-            _remove_path(header_path, "curl 临时响应头")
+            try:
+                if progress_tracker is not None:
+                    progress_tracker.transfer_stopped(task)
+            finally:
+                lasp_limiter.release()
+                _remove_path(header_path, "curl 临时响应头")
 
         if cooldown is not None:
             logger.warning(
@@ -1317,7 +1329,7 @@ def _download_mms_sdc_with_curl(
                 cooldown.next_allowed_utc.isoformat(),
                 task.file_name,
             )
-            if options.progress:
+            if options.progress and progress_tracker is None:
                 console.print(
                     f"[{now_text()}] LASP 返回 HTTP 429，全局暂停 {cooldown.seconds:.0f}s "
                     f"（{attempt}/{max_attempts}，{task.file_name}）"
@@ -1428,8 +1440,10 @@ def _download_mms_sdc_with_curl(
         if attempt >= max_attempts:
             raise error
         delay = 0.0 if cooldown is not None else retry_wait(attempt, retry_after)
+        if progress_tracker is not None:
+            progress_tracker.retry(task, attempt + 1, max_attempts, delay, error)
         if options.progress:
-            if cooldown is None:
+            if progress_tracker is None and cooldown is None:
                 console.print(f"[{now_text()}] 重试 {attempt + 1}/{max_attempts}  {task.file_name}  {error}，等待 {delay:.0f}s")
         if cancel_event is not None:
             if cancel_event.wait(delay):
@@ -1451,6 +1465,7 @@ def download_from_url(
     attempt_limit: int | None = None,
     cancel_event: threading.Event | None = None,
     lasp_limiter: LaspRequestLimiter | None = None,
+    progress_tracker: LaspProgressTracker | None = None,
 ) -> int:
     ensure_within_root(options.download_dir, task.local_path)
     ensure_within_root(options.download_dir, task.temp_path)
@@ -1478,6 +1493,7 @@ def download_from_url(
             max_attempts,
             cancel_event,
             lasp_limiter,
+            progress_tracker,
         )
     for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -1594,6 +1610,7 @@ def execute_task(
     logger: logging.Logger,
     cancel_event: threading.Event,
     lasp_limiter: LaspRequestLimiter | None = None,
+    progress_tracker: LaspProgressTracker | None = None,
 ) -> DownloadResult:
     started = time.time()
     if task.action == "skip":
@@ -1615,6 +1632,7 @@ def execute_task(
             logger,
             cancel_event=cancel_event,
             lasp_limiter=lasp_limiter,
+            progress_tracker=progress_tracker,
         )
         removed = remove_lower_versions(task.replace_candidates, options.download_dir, logger) if options.overwrite_lower_version else 0
         return DownloadResult("downloaded", task.file_name, task.user_path, task.source, written, removed, time.time() - started, "下载完成")
@@ -1647,7 +1665,11 @@ def execute_downloads(
         raise RuntimeError("MMS SDC downloads require the shared LASP limiter")
     if options.progress:
         prefix = f"[下载 {label}] " if label else ""
-        console.print(f"{prefix}开始: {len(tasks)} 个文件，{options.max_concurrent} 并发，每文件最多尝试 {options.max_retries} 次")
+        console.print(
+            f"{prefix}开始: {len(tasks)} 个文件，通用并发 {options.max_concurrent}，"
+            f"MMS LASP individual 最多 {LASP_MAX_CONCURRENT_REQUESTS}，"
+            f"每文件最多尝试 {options.max_retries} 次"
+        )
 
     cancel_event = threading.Event()
     batch_plan = plan_lasp_batches(tasks, options)
@@ -1692,9 +1714,37 @@ def execute_downloads(
         raise
 
     individual_tasks = batch_fallback_tasks + individual_tasks
+    lasp_individual_tasks = [
+        task
+        for task in individual_tasks
+        if task.action == "download"
+        and task.source == "official"
+        and task.mission.lower() == "mms"
+    ]
+    lasp_individual_task_ids = {id(task) for task in lasp_individual_tasks}
+    progress_tracker = None
+    progress_renderer = None
+    if options.progress and lasp_individual_tasks:
+        assert lasp_limiter is not None
+        progress_tracker = LaspProgressTracker()
+        for task in lasp_individual_tasks:
+            progress_tracker.register(task)
+        progress_renderer = LaspProgressRenderer(progress_tracker, lasp_limiter, logger)
+        progress_renderer.start()
+
     task_iter = iter(individual_tasks)
     pending: dict = {}
-    pool = ThreadPoolExecutor(max_workers=options.max_concurrent)
+    only_lasp = bool(lasp_individual_tasks) and all(
+        task.action == "skip"
+        or (task.source == "official" and task.mission.lower() == "mms")
+        for task in individual_tasks
+    )
+    worker_count = (
+        min(options.max_concurrent, LASP_MAX_CONCURRENT_REQUESTS)
+        if only_lasp
+        else options.max_concurrent
+    )
+    pool = ThreadPoolExecutor(max_workers=worker_count)
 
     def submit_next() -> bool:
         if cancel_event.is_set():
@@ -1711,6 +1761,7 @@ def execute_downloads(
             logger,
             cancel_event,
             lasp_limiter,
+            progress_tracker,
         )
         pending[future] = task
         return True
@@ -1725,11 +1776,20 @@ def execute_downloads(
                 try:
                     result = future.result()
                 except TransientDownloadError as exc:
+                    if progress_tracker is not None and id(task) in lasp_individual_task_ids:
+                        progress_tracker.failed(task, exc)
                     raise DownloadSourceUnavailable(task.source, task.user_path, exc) from exc
                 completed += 1
                 summary.record(result)
-                if options.progress:
+                if progress_tracker is not None and id(task) in lasp_individual_task_ids:
                     if result.status == "downloaded":
+                        progress_tracker.completed(task)
+                    elif result.status == "failed":
+                        progress_tracker.failed(task, result.message)
+                if options.progress:
+                    if id(task) in lasp_individual_task_ids:
+                        pass
+                    elif result.status == "downloaded":
                         speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 else 0.0
                         console.print(f"[{completed}/{len(tasks)}] {now_text()}  下载完成  {result.file_name}  ({human_bytes(result.bytes_written)}, {human_bytes(speed)}/s)")
                     elif result.status == "skipped":
@@ -1751,4 +1811,7 @@ def execute_downloads(
         raise
     else:
         pool.shutdown(wait=True)
+    finally:
+        if progress_renderer is not None:
+            progress_renderer.stop()
     return summary

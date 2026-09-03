@@ -572,10 +572,11 @@ class DownloadIntegrityTests(OfflineTestCase):
             self.assertEqual(len(CDF_PAYLOAD), summary.bytes_written)
             self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
 
-    def test_threaded_executor_serializes_lasp_curl_processes_only(self) -> None:
+    def test_threaded_executor_runs_four_lasp_curls_but_never_five(self) -> None:
         active = 0
         peak_active = 0
         active_lock = threading.Lock()
+        four_active = threading.Event()
 
         def fake_run(args, _cancel_event):
             nonlocal active, peak_active
@@ -584,8 +585,11 @@ class DownloadIntegrityTests(OfflineTestCase):
             with active_lock:
                 active += 1
                 peak_active = max(peak_active, active)
+                if active == 4:
+                    four_active.set()
             try:
-                time.sleep(0.05)
+                if not four_active.wait(1):
+                    raise AssertionError("four LASP curl transfers never overlapped")
                 part_path.write_bytes(CDF_PAYLOAD)
                 header_path.write_text(
                     "HTTP/1.1 200 OK\r\n"
@@ -605,7 +609,7 @@ class DownloadIntegrityTests(OfflineTestCase):
                 {
                     "download_dir": str(root),
                     "source_priority": ["official", "cdaweb"],
-                    "max_concurrent": 2,
+                    "max_concurrent": 5,
                     "max_retries": 1,
                     "timeout_seconds": 2,
                     "confirm_before_download": False,
@@ -617,31 +621,28 @@ class DownloadIntegrityTests(OfflineTestCase):
                 }
             )
             options = validate_options(raw)
-            first = self.make_task(
-                root,
-                "https://lasp.example/first.cdf",
-                local_path=root / "mms" / "first.cdf",
-                source="official",
-            )
-            second = self.make_task(
-                root,
-                "https://lasp.example/second.cdf",
-                local_path=root / "mms" / "second.cdf",
-                source="official",
-            )
+            tasks = [
+                self.make_task(
+                    root,
+                    f"https://lasp.example/file-{index}.cdf",
+                    local_path=root / "mms" / f"file-{index}.cdf",
+                    source="official",
+                )
+                for index in range(5)
+            ]
             with mock.patch.object(downloads.shutil, "which", return_value="/usr/bin/curl"), mock.patch.object(
                 downloads, "_run_curl_process", side_effect=fake_run
             ):
                 summary = execute_downloads(
-                    [first, second],
+                    tasks,
                     options,
                     mock.Mock(),
                     mock.Mock(spec=logging.Logger),
                     lasp_limiter=LaspRequestLimiter(0),
                 )
 
-        self.assertEqual(2, summary.downloaded)
-        self.assertEqual(1, peak_active)
+        self.assertEqual(5, summary.downloaded)
+        self.assertEqual(4, peak_active)
 
     def test_exhausted_transient_failure_requests_a_month_source_switch(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -9,6 +9,7 @@
 - MMS SDC (LASP)、CDAWeb 与 SPDF 数据源回退；
 - 日期目录和常见日期文件名过滤；
 - 远程目录缓存、有限并发和重试；
+- MMS LASP 每文件独立实时速度、进度和 ETA；
 - 带远程校验标识的安全断点续传；
 - 原子落盘、已有文件复用和下载前 dry-run。
 
@@ -19,7 +20,8 @@
 - `core.py`：数据模型、配置校验和公共函数。
 - `sources.py`：CDAWeb/SPDF 目录读取、树遍历和日期过滤。
 - `downloads.py`：本地计划、续传、校验和并发下载。
-- `lasp_limiter.py`：LASP host 级单并发、请求启动间隔和 429 全局冷却。
+- `lasp_limiter.py`：LASP host 级 4 请求硬上限、请求启动间隔和 429 全局冷却。
+- `lasp_progress.py`：LASP 单文件传输的本地进度采样和统一终端渲染。
 - `tests/`：不访问公网的离线回归测试。
 
 不要单独执行 `core.py`、`sources.py` 或 `downloads.py`。
@@ -80,7 +82,7 @@ DOWNLOAD_TREE = {
 - `$lasp_min_request_interval_seconds` 限制 LASP 新请求的启动频率，默认 5 秒；它只作用于 MMS SDC (LASP)。
 - `$lasp_batch_enabled` 默认 `True`。关闭后 MMS official 完全退回现有的 individual `public/data` downloader。
 - `$lasp_batch_target_mib` 默认 300 MiB，表示批次期望的源 CDF 总大小；`$lasp_batch_max_mib` 默认 500 MiB，是不可超过的硬限制；`$lasp_batch_max_files` 默认 12。
-- downloader 的默认全局并发仍为 5；LASP 的单活动请求限制由独立 limiter 实现，不会降低 CDAWeb、SPDF 或 Cluster official 的并发能力。
+- downloader 的默认通用并发仍为 5；MMS LASP 的 independent `public/data` 下载最多同时执行 4 个 curl，独立 limiter 还会硬性阻止第 5 个 LASP 请求。CDAWeb、SPDF 或 Cluster official 的并发能力不变。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
@@ -232,9 +234,9 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 ## 断点续传与换源
 
 - MMS SDC (LASP) 的 `public/data` 和 batch `download/science` 文件传输使用 PATH 中的系统 `curl`；LASP `file_names`/`file_info` 发现以及 CDAWeb、SPDF、Cluster official 文件传输仍使用 Python urllib。
-- 一个程序运行内，LASP `file_names/science`、`file_info/science`、`public/data` 和 `download/science` 共享同一个 host 级 limiter：无论全局下载并发设为多少，LASP 同时最多只有一个活动 HTTP 请求。
-- limiter 约束 request start，而不是在请求完成后固定 sleep；若一个文件的传输时间已经超过最小间隔，下一个 LASP 请求可在槽位释放后立即开始。
-- 任一 LASP 请求收到 429 后，会在释放活动请求槽之前发布全局 cooldown。合法 `Retry-After` 支持 delta-seconds 和 HTTP-date；缺失或异常时依次使用 30、60、120、240、300 秒退避，最大保持 300 秒。
+- 一个程序运行内，LASP `file_names/science`、`file_info/science`、`public/data` 和 `download/science` 共享同一个 host 级 limiter。MMS official LASP 最多同时存在 4 个活动 HTTP 传输；individual 下载队列也最多使用 4 个 worker，因此最多真实运行 4 个 curl。现有 batch 仍逐批串行执行。
+- limiter 全局约束每个新 request 的启动时刻，而不限制已经建立连接的传输带宽。默认最小启动间隔为 5 秒，所以四个长文件可以在约 0、5、10、15 秒依次启动后重叠传输；小文件快速完成也不能形成四条不受控的请求流。
+- 任一 LASP 请求收到 429 后，会在释放该活动请求槽之前发布全局 cooldown。合法 `Retry-After` 支持 delta-seconds 和 HTTP-date，并保证新请求至少等到服务器指定时刻；缺失或异常时依次使用 30、60、120、240、300 秒退避，最大保持 300 秒。已经在传输的其他连接不会被终止，但所有 worker 在 cooldown 到期前都不能启动新的 LASP 请求。
 - 429 后提高的请求启动间隔和 backoff pressure 都不会因一次成功立即清零；每累计两个成功请求才降低一级，直至恢复到配置的基础状态。cooldown 等待使用可取消事件，Ctrl+C 不需要等完整冷却时间。
 - `cache_remote_listing=True` 时，完全相同且成功的 MMS API URL 会复用响应，避免重复 `file_names`/`file_info` 请求；查询参数和文件选择语义不变。
 - LASP 的每次 Python 重试只启动一个 `curl --disable --retry 0` 进程；失败后保留本次新增的可信 `.part` 进度，下一次从最新断点继续，避免 curl 内部重试回退传输位置。
@@ -244,6 +246,24 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。
 - 校验标识变化、Range 无效或服务器不支持续传时会从头下载，不会把不同远程对象拼接到一起。
 - 每个目标都重新从自己的首选源开始。某个目标的临时故障只会让该目标依次回退，不会让后续目标永久跳过 MMS SDC (LASP)。
+
+### LASP 实时进度
+
+individual `public/data` curl 保持 `--silent --show-error`，不会让四个 curl 的默认进度条互相覆盖。worker 只更新线程安全的共享状态；单一 renderer 每 1 秒读取各自 `.part` 的本地文件大小，并用 `alpha=0.35` 的指数移动平均显示每个文件自己的速度。百分比和 ETA 使用 `file_info/science` 已经返回的 `RemoteFile.size`，不会增加 HEAD、API 或其他 LASP 请求。
+
+断点续传开始时以当时已有的 `.part` 大小作为本次采样 baseline，因此已有字节参与总进度，却不会被误算成本次速度。每次 retry 都重新设置速度 baseline，但整体已下载字节不回零。TTY 使用一个动态区域显示活动数、每文件 `downloaded / total`、百分比、平滑速度、ETA、总吞吐量以及 429 cooldown；重定向、CI 和 cron 等 non-TTY 环境不输出 ANSI 光标控制，只保留开始、retry、cooldown、完成和失败等有限事件。
+
+```text
+LASP downloads [4/4 active]  Total current throughput: 15.1 MB/s
+mms1_fgm_brst_l2_20151210113123_v5.87.0.cdf
+  42.6 MB / 118.3 MB  36.0%  3.8 MB/s  ETA 00:20
+mms2_fgm_brst_l2_20151210113123_v5.87.0.cdf
+  58.1 MB / 121.7 MB  47.7%  4.2 MB/s  ETA 00:15
+mms3_fgm_brst_l2_20151210113123_v5.87.0.cdf
+  31.9 MB / 116.5 MB  27.4%  3.1 MB/s  ETA 00:27
+mms4_fgm_brst_l2_20151210113123_v5.87.0.cdf
+  66.4 MB / 119.9 MB  55.4%  4.0 MB/s  ETA 00:13
+```
 
 ### LASP MMS production batch
 
