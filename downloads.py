@@ -1726,8 +1726,13 @@ def execute_downloads(
     progress_renderer = None
     if options.progress and lasp_individual_tasks:
         assert lasp_limiter is not None
-        progress_tracker = LaspProgressTracker()
-        for task in lasp_individual_tasks:
+        progress_tracker = LaspProgressTracker(
+            planned_total=len(tasks),
+            downloaded=summary.downloaded,
+            skipped=summary.skipped,
+            failed=summary.failed,
+        )
+        for task in individual_tasks:
             progress_tracker.register(task)
         progress_renderer = LaspProgressRenderer(progress_tracker, lasp_limiter, logger)
         progress_renderer.start()
@@ -1781,19 +1786,65 @@ def execute_downloads(
                     raise DownloadSourceUnavailable(task.source, task.user_path, exc) from exc
                 completed += 1
                 summary.record(result)
-                if progress_tracker is not None and id(task) in lasp_individual_task_ids:
-                    if result.status == "downloaded":
+                is_lasp_task = (
+                    task.source == "official" and task.mission.lower() == "mms"
+                )
+                if progress_tracker is not None:
+                    if result.status == "downloaded" and id(task) in lasp_individual_task_ids:
                         progress_tracker.completed(task)
+                    elif result.status == "downloaded":
+                        speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 else 0.0
+                        progress_tracker.completed_external(
+                            task,
+                            result.bytes_written,
+                            result.duration_seconds,
+                            f"[{completed}/{len(tasks)}] {now_text()}  下载完成  {result.file_name}  "
+                            f"({human_bytes(result.bytes_written)}, {human_bytes(speed)}/s)",
+                        )
+                    elif result.status == "skipped":
+                        event_text = None
+                        if not is_lasp_task:
+                            event_text = (
+                                f"[{completed}/{len(tasks)}] {now_text()}  已存在跳过  "
+                                f"{result.file_name}  ({human_bytes(result.bytes_written)})"
+                            )
+                        progress_tracker.skipped(task, result.bytes_written, event_text)
                     elif result.status == "failed":
-                        progress_tracker.failed(task, result.message)
+                        if is_lasp_task:
+                            progress_tracker.failed(task, result.message)
+                        else:
+                            progress_tracker.failed_external(
+                                task,
+                                result.message,
+                                f"[{completed}/{len(tasks)}] {now_text()}  下载失败  "
+                                f"{result.file_name}  ({result.message})",
+                            )
                 if options.progress:
-                    if id(task) in lasp_individual_task_ids:
+                    if progress_tracker is not None:
                         pass
                     elif result.status == "downloaded":
                         speed = result.bytes_written / result.duration_seconds if result.duration_seconds > 0 else 0.0
-                        console.print(f"[{completed}/{len(tasks)}] {now_text()}  下载完成  {result.file_name}  ({human_bytes(result.bytes_written)}, {human_bytes(speed)}/s)")
+                        if is_lasp_task:
+                            console.print(
+                                f"✓ {result.file_name} — {human_bytes(result.bytes_written)}, "
+                                f"avg {human_bytes(speed)}/s"
+                            )
+                        else:
+                            console.print(
+                                f"[{completed}/{len(tasks)}] {now_text()}  下载完成  "
+                                f"{result.file_name}  ({human_bytes(result.bytes_written)}, "
+                                f"{human_bytes(speed)}/s)"
+                            )
                     elif result.status == "skipped":
-                        console.print(f"[{completed}/{len(tasks)}] {now_text()}  已存在跳过  {result.file_name}  ({human_bytes(result.bytes_written)})")
+                        if is_lasp_task:
+                            console.print(
+                                f"↷ 已存在  {result.file_name} — {human_bytes(result.bytes_written)}"
+                            )
+                        else:
+                            console.print(
+                                f"[{completed}/{len(tasks)}] {now_text()}  已存在跳过  "
+                                f"{result.file_name}  ({human_bytes(result.bytes_written)})"
+                            )
                     else:
                         console.print(f"[{completed}/{len(tasks)}] {now_text()}  下载失败  {result.file_name}  ({result.message})")
                 submit_next()
