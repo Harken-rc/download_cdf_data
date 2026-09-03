@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import http.client
 import json
 import logging
@@ -16,10 +17,13 @@ import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from core import (
     USER_AGENT,
@@ -48,6 +52,8 @@ CDF_MAGICS = {bytes.fromhex("cdf30001"), bytes.fromhex("cdf26002"), bytes.fromhe
 CURL_LOCAL_ERROR_CODES = {23, 26, 27, 37}
 CURL_PERMANENT_ERROR_CODES = {1, 2, 3, 4, 43, 47, 48, 58, 59, 60, 77, 90, 91, 98, 100}
 CURL_RESUME_ERROR_CODES = {33, 36}
+LASP_BATCH_ENDPOINT = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/download/science"
+ZIP_CONTENT_TYPES = ("application/zip", "application/x-zip-compressed")
 
 
 class DownloadError(RuntimeError):
@@ -78,6 +84,82 @@ class DownloadSourceUnavailable(DownloadError):
         self.target = target
         self.detail = str(message)
         super().__init__(f"{source} 在 {target} 下载失败: {message}")
+
+
+class BatchValidationError(TransientDownloadError):
+    """A complete batch response was not safe to commit and may be retried."""
+
+
+@dataclass(frozen=True)
+class LaspBatchPlan:
+    batches: tuple[tuple[DownloadTask, ...], ...]
+    individual: tuple[DownloadTask, ...]
+
+    @property
+    def batch_file_count(self) -> int:
+        return sum(len(batch) for batch in self.batches)
+
+
+@dataclass(frozen=True)
+class LaspBatchOutcome:
+    results: tuple[DownloadResult, ...]
+    zip_bytes: int
+    network_duration_seconds: float
+
+
+def plan_lasp_batches(tasks: list[DownloadTask], options: Options) -> LaspBatchPlan:
+    """Group eligible post-build_tasks MMS LASP downloads without guessing sizes."""
+
+    if not options.lasp_batch_enabled:
+        return LaspBatchPlan((), tuple(tasks))
+
+    max_bytes = options.lasp_batch_max_mib * 1024 * 1024
+    target_bytes = options.lasp_batch_target_mib * 1024 * 1024
+    candidates = [
+        task
+        for task in tasks
+        if task.action == "download"
+        and task.source == "official"
+        and task.mission.lower() == "mms"
+        and task.file_name.lower().endswith(".cdf")
+        and task.size is not None
+        and task.size <= max_bytes
+    ]
+    duplicate_names = {
+        name for name, count in Counter(task.file_name for task in candidates).items() if count > 1
+    }
+    eligible_ids = {id(task) for task in candidates if task.file_name not in duplicate_names}
+    groups: list[tuple[DownloadTask, ...]] = []
+    current: list[DownloadTask] = []
+    current_bytes = 0
+
+    def emit() -> None:
+        nonlocal current, current_bytes
+        if current:
+            groups.append(tuple(current))
+        current = []
+        current_bytes = 0
+
+    for task in tasks:
+        if id(task) not in eligible_ids:
+            continue
+        assert task.size is not None
+        if current and (
+            current_bytes >= target_bytes
+            or len(current) >= options.lasp_batch_max_files
+            or current_bytes + task.size > max_bytes
+        ):
+            emit()
+        current.append(task)
+        current_bytes += task.size
+        if len(current) >= options.lasp_batch_max_files:
+            emit()
+    emit()
+
+    batches = tuple(group for group in groups if len(group) >= 2)
+    batched_ids = {id(task) for group in batches for task in group}
+    individual = tuple(task for task in tasks if id(task) not in batched_ids)
+    return LaspBatchPlan(batches, individual)
 
 
 def now_text() -> str:
@@ -790,6 +872,334 @@ def _commit_curl_part(
         raise LocalFileError(f"无法提交下载文件 {task.local_path}: {exc}") from exc
 
 
+def _zip_entry_is_unsafe(filename: str) -> bool:
+    normalized = filename.replace("\\", "/")
+    if not normalized or normalized.startswith(("/", "//")) or re.match(r"^[A-Za-z]:", normalized):
+        return True
+    return ".." in PurePosixPath(normalized).parts
+
+
+def _build_lasp_batch_url(tasks: tuple[DownloadTask, ...]) -> str:
+    names = [task.file_name for task in tasks]
+    if len(names) < 2 or len(set(names)) != len(names):
+        raise BatchValidationError("LASP batch 必须包含至少两个 basename 唯一的文件")
+    for name in names:
+        if (
+            not name
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or "\x00" in name
+            or "," in name
+            or re.match(r"^[A-Za-z]:", name)
+        ):
+            raise BatchValidationError(f"LASP batch 文件名不是安全 basename: {name!r}")
+    query = urllib.parse.urlencode({"files": ",".join(names)}, safe=",")
+    return f"{LASP_BATCH_ENDPOINT}?{query}"
+
+
+def _batch_workspace(options: Options, tasks: tuple[DownloadTask, ...]) -> Path:
+    digest = hashlib.sha256("\n".join(task.file_name for task in tasks).encode("utf-8")).hexdigest()[:20]
+    workspace = options.download_dir / ".batch_tmp" / f"batch_{digest}"
+    ensure_within_root(options.download_dir, workspace)
+    return workspace
+
+
+def _clear_batch_workspace(options: Options, workspace: Path) -> None:
+    ensure_within_root(options.download_dir, workspace)
+    try:
+        shutil.rmtree(workspace)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise LocalFileError(f"无法清理 LASP batch 临时目录 {workspace}: {exc}") from exc
+
+
+def _validate_and_stage_batch(
+    zip_path: Path,
+    headers: dict[str, str],
+    tasks: tuple[DownloadTask, ...],
+    options: Options,
+    files_dir: Path,
+) -> dict[str, Path]:
+    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in ZIP_CONTENT_TYPES:
+        raise BatchValidationError(f"LASP batch 响应不是 ZIP Content-Type: {content_type or 'missing'}")
+    if not zipfile.is_zipfile(zip_path):
+        raise BatchValidationError("LASP batch 响应未通过 zipfile.is_zipfile()")
+
+    task_by_name = {task.file_name: task for task in tasks}
+    expected = set(task_by_name)
+    staged: dict[str, Path] = {}
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            infos = archive.infolist()
+            unsafe = sorted({info.filename for info in infos if _zip_entry_is_unsafe(info.filename)})
+            if unsafe:
+                raise BatchValidationError(f"LASP batch 包含不安全 ZIP 路径: {unsafe}")
+            duplicate_entries = sorted(
+                name for name, count in Counter(info.filename for info in infos).items() if count > 1
+            )
+            if duplicate_entries:
+                raise BatchValidationError(f"LASP batch 包含重复 ZIP entry: {duplicate_entries}")
+
+            file_infos = [info for info in infos if not info.is_dir()]
+            basenames = [PurePosixPath(info.filename.replace("\\", "/")).name for info in file_infos]
+            duplicate_basenames = sorted(
+                name for name, count in Counter(basenames).items() if count > 1
+            )
+            if duplicate_basenames:
+                raise BatchValidationError(f"LASP batch 包含重复 basename: {duplicate_basenames}")
+            actual = set(basenames)
+            if actual != expected:
+                raise BatchValidationError(
+                    f"LASP batch 文件集合不一致: missing={sorted(expected - actual)}, "
+                    f"unexpected={sorted(actual - expected)}"
+                )
+
+            try:
+                bad_crc = archive.testzip()
+            except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                raise BatchValidationError(f"LASP batch CRC 检查失败: {exc}") from exc
+            if bad_crc is not None:
+                raise BatchValidationError(f"LASP batch CRC 检查失败: {bad_crc}")
+
+            try:
+                files_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise LocalFileError(f"无法创建 batch staging 目录 {files_dir}: {exc}") from exc
+            for info, basename in zip(file_infos, basenames):
+                task = task_by_name[basename]
+                normalized = info.filename.replace("\\", "/")
+                parts = PurePosixPath(normalized).parts
+                if len(parts) != 1:
+                    try:
+                        local_rel = task.local_path.relative_to(options.download_dir)
+                    except ValueError as exc:
+                        raise LocalFileError(f"batch 目标路径越出 download_dir: {task.local_path}") from exc
+                    expected_rest = local_rel.parts[1:] if local_rel.parts[:1] == ("mms",) else ()
+                    if parts[:2] != ("mms", "data") or tuple(parts[2:]) != expected_rest:
+                        raise BatchValidationError(
+                            f"ZIP entry 与 DownloadTask.local_path 不一致: {info.filename!r} -> {task.local_path}"
+                        )
+                if task.size is None or info.file_size != task.size:
+                    raise BatchValidationError(
+                        f"ZIP member 大小不一致 {basename}: ZIP={info.file_size}, expected={task.size}"
+                    )
+
+                staged_path = files_dir / f"{basename}.part"
+                ensure_within_root(options.download_dir, staged_path)
+                try:
+                    with archive.open(info, "r") as source_handle, staged_path.open("wb") as output_handle:
+                        shutil.copyfileobj(source_handle, output_handle, length=CHUNK_SIZE)
+                    staged_size = staged_path.stat().st_size
+                except OSError as exc:
+                    raise LocalFileError(f"无法写入 batch staging 文件 {staged_path}: {exc}") from exc
+                except (RuntimeError, zipfile.BadZipFile) as exc:
+                    raise BatchValidationError(f"无法流式提取 ZIP member {basename}: {exc}") from exc
+                if staged_size != task.size:
+                    raise BatchValidationError(
+                        f"staging 大小不一致 {basename}: staged={staged_size}, expected={task.size}"
+                    )
+                if not validate_data_file(staged_path):
+                    raise BatchValidationError(f"staging CDF 结构校验失败: {basename}")
+                staged[basename] = staged_path
+    except zipfile.BadZipFile as exc:
+        raise BatchValidationError(f"LASP batch ZIP 无效: {exc}") from exc
+    return staged
+
+
+def _commit_staged_batch(
+    tasks: tuple[DownloadTask, ...],
+    staged: dict[str, Path],
+    options: Options,
+    logger: logging.Logger,
+    cancel_event: threading.Event | None,
+    duration_seconds: float,
+) -> tuple[DownloadResult, ...]:
+    results: list[DownloadResult] = []
+    for task in tasks:
+        if cancel_event is not None and cancel_event.is_set():
+            raise KeyboardInterrupt
+        staged_path = staged[task.file_name]
+        ensure_within_root(options.download_dir, task.local_path)
+        try:
+            task.local_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path.replace(task.local_path)
+            written = task.local_path.stat().st_size
+        except OSError as exc:
+            raise LocalFileError(f"无法提交 batch 文件 {task.local_path}: {exc}") from exc
+        _unlink_part(task.temp_path)
+        removed = (
+            remove_lower_versions(task.replace_candidates, options.download_dir, logger)
+            if options.overwrite_lower_version
+            else 0
+        )
+        results.append(
+            DownloadResult(
+                "downloaded",
+                task.file_name,
+                task.user_path,
+                task.source,
+                written,
+                removed,
+                duration_seconds,
+                "LASP batch 已验证/已保存",
+            )
+        )
+    return tuple(results)
+
+
+def _download_lasp_batch(
+    tasks: tuple[DownloadTask, ...],
+    options: Options,
+    console,
+    logger: logging.Logger,
+    cancel_event: threading.Event,
+    lasp_limiter: LaspRequestLimiter,
+    batch_index: int,
+    batch_total: int,
+) -> LaspBatchOutcome:
+    curl_path = shutil.which("curl")
+    if curl_path is None:
+        raise LocalFileError("MMS SDC (LASP) batch 文件传输需要系统 curl，但当前 PATH 中未找到 curl")
+    url = _build_lasp_batch_url(tasks)
+    workspace = _batch_workspace(options, tasks)
+    last_error: DownloadError | None = None
+
+    for attempt in range(1, options.max_retries + 1):
+        if cancel_event.is_set():
+            raise KeyboardInterrupt
+        _clear_batch_workspace(options, workspace)
+        try:
+            workspace.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise LocalFileError(f"无法创建 LASP batch 临时目录 {workspace}: {exc}") from exc
+        zip_path = workspace / "batch.zip.part"
+        header_path = workspace / "response.headers.tmp"
+        files_dir = workspace / "files"
+        args = [
+            curl_path,
+            "--disable",
+            "--location",
+            "--fail",
+            "--retry",
+            "0",
+            "--connect-timeout",
+            str(options.timeout_seconds),
+            "--speed-limit",
+            "20480",
+            "--speed-time",
+            "120",
+            "--silent",
+            "--show-error",
+            "--user-agent",
+            USER_AGENT,
+            "--dump-header",
+            str(header_path),
+            "--output",
+            str(zip_path),
+            "--write-out",
+            "\nCURL_HTTP_CODE:%{http_code}\n",
+            url,
+        ]
+
+        cooldown = None
+        network_started = 0.0
+        network_duration = 0.0
+        try:
+            lasp_limiter.acquire(cancel_event)
+            try:
+                network_started = time.monotonic()
+                returncode, stdout, stderr, interrupted = _run_curl_process(args, cancel_event)
+                network_duration = time.monotonic() - network_started
+                blocks = _read_curl_header_blocks(header_path)
+                final_http_code = _curl_http_code(stdout)
+                final_block = _select_final_curl_header_block(blocks, final_http_code)
+                status = final_block[0] if final_block is not None else final_http_code
+                headers = final_block[1] if final_block is not None else None
+                if status == 429:
+                    retry_after_value = headers.get("retry-after") if headers is not None else None
+                    cooldown = lasp_limiter.record_429(retry_after_value)
+            finally:
+                lasp_limiter.release()
+        except BaseException:
+            _clear_batch_workspace(options, workspace)
+            raise
+
+        if interrupted:
+            _clear_batch_workspace(options, workspace)
+            raise KeyboardInterrupt
+
+        try:
+            if cooldown is not None:
+                logger.warning(
+                    "LASP batch rate limited host=%s HTTP=429 attempt=%s/%s files=%s cooldown=%.3fs",
+                    LASP_HOST,
+                    attempt,
+                    options.max_retries,
+                    len(tasks),
+                    cooldown.seconds,
+                )
+                if options.progress:
+                    console.print(
+                        f"[{now_text()}] LASP batch 返回 HTTP 429，全局暂停 {cooldown.seconds:.0f}s "
+                        f"（{attempt}/{options.max_retries}）"
+                    )
+                raise TransientDownloadError("LASP batch HTTP 429")
+            if returncode != 0:
+                raise _curl_error(returncode, status, stderr)
+            if final_block is None or status != 200 or headers is None:
+                raise BatchValidationError(f"LASP batch 缺失有效 HTTP 200 响应头: HTTP={status}")
+
+            try:
+                zip_bytes = zip_path.stat().st_size
+            except OSError as exc:
+                raise LocalFileError(f"无法读取 LASP batch ZIP 大小 {zip_path}: {exc}") from exc
+            staged = _validate_and_stage_batch(zip_path, headers, tasks, options, files_dir)
+            results = _commit_staged_batch(
+                tasks, staged, options, logger, cancel_event, network_duration
+            )
+            lasp_limiter.record_success()
+            if options.progress:
+                speed = zip_bytes / network_duration if network_duration > 0 else 0.0
+                source_bytes = sum(task.size or 0 for task in tasks)
+                console.print(
+                    f"[LASP batch {batch_index}/{batch_total}] 下载完成  {len(tasks)} files  "
+                    f"{human_bytes(source_bytes)} source files  ZIP {human_bytes(zip_bytes)}  "
+                    f"{human_bytes(speed)}/s  CRC PASS  validated {len(results)}/{len(tasks)}"
+                )
+            _clear_batch_workspace(options, workspace)
+            return LaspBatchOutcome(results, zip_bytes, network_duration)
+        except LocalFileError:
+            _clear_batch_workspace(options, workspace)
+            raise
+        except KeyboardInterrupt:
+            _clear_batch_workspace(options, workspace)
+            raise
+        except (PermanentDownloadError, TransientDownloadError) as exc:
+            last_error = exc
+            _clear_batch_workspace(options, workspace)
+            logger.warning(
+                "LASP batch failed attempt=%s/%s files=%s error=%s",
+                attempt,
+                options.max_retries,
+                len(tasks),
+                exc,
+            )
+            if isinstance(exc, PermanentDownloadError) or attempt >= options.max_retries:
+                raise
+            delay = 0.0 if cooldown is not None else retry_wait(attempt)
+            if options.progress and cooldown is None:
+                console.print(
+                    f"[{now_text()}] 重试 LASP batch {attempt + 1}/{options.max_retries}  {exc}，等待 {delay:.0f}s"
+                )
+            if cancel_event.wait(delay):
+                raise KeyboardInterrupt
+
+    raise last_error or TransientDownloadError("LASP batch 超过最大尝试次数")
+
+
 def _download_mms_sdc_with_curl(
     task: DownloadTask,
     url: str,
@@ -1240,7 +1650,49 @@ def execute_downloads(
         console.print(f"{prefix}开始: {len(tasks)} 个文件，{options.max_concurrent} 并发，每文件最多尝试 {options.max_retries} 次")
 
     cancel_event = threading.Event()
-    task_iter = iter(tasks)
+    batch_plan = plan_lasp_batches(tasks, options)
+    individual_tasks = list(batch_plan.individual)
+    batch_fallback_tasks: list[DownloadTask] = []
+    completed = 0
+    try:
+        for batch_index, batch in enumerate(batch_plan.batches, 1):
+            try:
+                outcome = _download_lasp_batch(
+                    batch,
+                    options,
+                    console,
+                    logger,
+                    cancel_event,
+                    lasp_limiter,
+                    batch_index,
+                    len(batch_plan.batches),
+                )
+            except LocalFileError:
+                raise
+            except DownloadError as exc:
+                logger.warning(
+                    "LASP batch exhausted; falling back to individual public/data files=%s error=%s",
+                    len(batch),
+                    exc,
+                )
+                if options.progress:
+                    console.print(
+                        f"[LASP batch {batch_index}/{len(batch_plan.batches)}] 失败，"
+                        f"回退到 individual public/data（{len(batch)} files）"
+                    )
+                batch_fallback_tasks.extend(batch)
+                continue
+            for result in outcome.results:
+                completed += 1
+                summary.record(result)
+                if options.progress:
+                    console.print(f"[{completed}/{len(tasks)}] {now_text()}  已验证/已保存  {result.file_name}")
+    except KeyboardInterrupt:
+        cancel_event.set()
+        raise
+
+    individual_tasks = batch_fallback_tasks + individual_tasks
+    task_iter = iter(individual_tasks)
     pending: dict = {}
     pool = ThreadPoolExecutor(max_workers=options.max_concurrent)
 
@@ -1264,9 +1716,8 @@ def execute_downloads(
         return True
 
     try:
-        for _ in range(min(options.max_concurrent, len(tasks))):
+        for _ in range(min(options.max_concurrent, len(individual_tasks))):
             submit_next()
-        completed = 0
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:

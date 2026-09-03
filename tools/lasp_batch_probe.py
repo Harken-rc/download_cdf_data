@@ -275,11 +275,11 @@ def inspect_zip(path: Path, expected_files: list[str]) -> ZipInspection:
             )
             file_names = [info.filename for info in infos if not info.is_dir()]
             basenames = [PurePosixPath(name.replace("\\", "/")).name for name in file_names]
-            entry_counts = Counter(file_names)
+            entry_counts = Counter(info.filename for info in infos)
             basename_counts = Counter(basenames)
             expected = set(expected_files)
             actual = set(basenames)
-            unsafe = tuple(sorted({name for name in file_names if zip_entry_is_unsafe(name)}))
+            unsafe = tuple(sorted({info.filename for info in infos if zip_entry_is_unsafe(info.filename)}))
             bad_crc_entry: str | None = None
             crc_passed = False
             error: str | None = None

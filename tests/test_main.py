@@ -4,6 +4,7 @@ import contextlib
 import io
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import main
@@ -67,6 +68,30 @@ class MainContractTests(OfflineTestCase):
             code = main.main(["--dry-run"])
         self.assertEqual(0, code)
         self.assertFalse(run.call_args.args[2])
+
+    def test_dry_run_prints_batch_plan_without_starting_transfer(self) -> None:
+        options, targets = validate_download_tree(_tree(("mms", "mms1", "edp", "brst", "l2", "dce")))
+        tasks = [
+            SimpleNamespace(
+                action="download",
+                source="official",
+                mission="mms",
+                size=200 * 1024 * 1024,
+                file_name=f"file_{index}.cdf",
+            )
+            for index in range(2)
+        ]
+        plan = PlanSummary(2, 0, 0, 0, 2, 0, 0, 400 * 1024 * 1024)
+        output = io.StringIO()
+        with mock.patch.object(main, "resolve_targets", return_value=([mock.Mock()], mock.Mock())), mock.patch.object(
+            main, "build_tasks", return_value=(tasks, plan)
+        ), mock.patch.object(main, "execute_downloads", side_effect=AssertionError("dry-run must not transfer")), contextlib.redirect_stdout(output):
+            code = main.run_targets(
+                targets, options, False, Path("test.log"), main.Console(), mock.Mock(spec=logging.Logger)
+            )
+        self.assertEqual(0, code)
+        self.assertIn("MMS LASP batch enabled", output.getvalue())
+        self.assertIn("batch groups 1", output.getvalue())
 
     def test_tree_targets_are_processed_in_declared_order(self) -> None:
         options, targets = validate_download_tree(_tree(("ace", "mag"), ("omni", "high_res_omni")))

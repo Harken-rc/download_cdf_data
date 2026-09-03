@@ -7,6 +7,7 @@
 - $download_dir：本地下载根目录；
 - $time_range：闭区间下载时间；
 - $source_priority：数据源尝试顺序；
+- $lasp_batch_*：MMS official 多文件 ZIP batch 开关与边界；
 - 普通键组成的数据目录树。
 """
 
@@ -18,6 +19,10 @@ DOWNLOAD_TREE = {
     "$time_range": ("2020-08-01", "2021-01-01"),
     "$source_priority": ["official", "cdaweb", "spdf"],
     "$lasp_min_request_interval_seconds": 5,
+    "$lasp_batch_enabled": True,
+    "$lasp_batch_target_mib": 300,
+    "$lasp_batch_max_mib": 500,
+    "$lasp_batch_max_files": 12,
 
     "mms": {
         "mms1": {"edp":{"brst": {"l2":{"dce":{}}}}},

@@ -52,6 +52,7 @@ class OptionsValidationTests(OfflineTestCase):
                 "overwrite_lower_version",
                 "progress",
                 "cache_remote_listing",
+                "lasp_batch_enabled",
             ):
                 for invalid in (0, 1, "False", "True", None):
                     with self.subTest(field=field, invalid=invalid):
@@ -62,7 +63,14 @@ class OptionsValidationTests(OfflineTestCase):
 
     def test_integer_options_reject_coercible_non_integers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            for field in ("max_concurrent", "max_retries", "timeout_seconds"):
+            for field in (
+                "max_concurrent",
+                "max_retries",
+                "timeout_seconds",
+                "lasp_batch_target_mib",
+                "lasp_batch_max_mib",
+                "lasp_batch_max_files",
+            ):
                 for invalid in (True, 2.0, "2"):
                     with self.subTest(field=field, invalid=invalid):
                         raw = self.valid_options(Path(temp_dir))
@@ -96,6 +104,24 @@ class OptionsValidationTests(OfflineTestCase):
             raw = self.valid_options(Path(temp_dir))
             raw["lasp_min_request_interval_seconds"] = 2.5
             self.assertEqual(2.5, validate_options(raw).lasp_min_request_interval_seconds)
+
+    def test_lasp_batch_limits_are_validated_together(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw = self.valid_options(Path(temp_dir))
+            raw["lasp_batch_target_mib"] = 0
+            with self.assertRaises(ConfigError):
+                validate_options(raw)
+
+            raw = self.valid_options(Path(temp_dir))
+            raw["lasp_batch_target_mib"] = 501
+            raw["lasp_batch_max_mib"] = 500
+            with self.assertRaises(ConfigError):
+                validate_options(raw)
+
+            raw = self.valid_options(Path(temp_dir))
+            raw["lasp_batch_max_files"] = 1
+            with self.assertRaises(ConfigError):
+                validate_options(raw)
 
 
 class DownloadTreeTests(OfflineTestCase):
@@ -134,6 +160,18 @@ class DownloadTreeTests(OfflineTestCase):
         }
         with self.assertRaises(ConfigError):
             validate_download_tree(raw)
+
+    def test_lasp_batch_controls_are_root_only(self) -> None:
+        for key, value in (
+            ("$lasp_batch_enabled", True),
+            ("$lasp_batch_target_mib", 300),
+            ("$lasp_batch_max_mib", 500),
+            ("$lasp_batch_max_files", 12),
+        ):
+            with self.subTest(key=key):
+                raw = {"$download_dir": "/tmp/data", "mms": {key: value, "mms1": {}}}
+                with self.assertRaises(ConfigError):
+                    validate_download_tree(raw)
 
     def test_tree_supports_paths_without_spacecraft_or_instrument(self) -> None:
         raw = {

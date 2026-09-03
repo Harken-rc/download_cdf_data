@@ -64,6 +64,10 @@ class Options:
     progress: bool
     cache_remote_listing: bool
     lasp_min_request_interval_seconds: float
+    lasp_batch_enabled: bool
+    lasp_batch_target_mib: int
+    lasp_batch_max_mib: int
+    lasp_batch_max_files: int
     max_concurrent_was_limited: bool = False
     configured_max_concurrent: int = 0
 
@@ -355,7 +359,8 @@ def validate_options(raw: dict) -> Options:
     required = {
         "download_dir", "source_priority", "max_concurrent", "max_retries", "timeout_seconds",
         "confirm_before_download", "resume", "overwrite_lower_version", "progress", "cache_remote_listing",
-        "lasp_min_request_interval_seconds",
+        "lasp_min_request_interval_seconds", "lasp_batch_enabled", "lasp_batch_target_mib",
+        "lasp_batch_max_mib", "lasp_batch_max_files",
     }
     missing = sorted(required - set(raw))
     unknown = sorted(set(raw) - required)
@@ -382,6 +387,14 @@ def validate_options(raw: dict) -> Options:
 
     configured = _require_positive_int(raw, "max_concurrent")
     max_concurrent = min(configured, MAX_CONCURRENT_LIMIT)
+    lasp_batch_target_mib = _require_positive_int(raw, "lasp_batch_target_mib")
+    lasp_batch_max_mib = _require_positive_int(raw, "lasp_batch_max_mib")
+    lasp_batch_max_files = _require_positive_int(raw, "lasp_batch_max_files")
+    if lasp_batch_max_mib < lasp_batch_target_mib:
+        raise ConfigError("DOWNLOAD_OPTIONS['lasp_batch_max_mib'] 必须 >= lasp_batch_target_mib。")
+    if lasp_batch_max_files < 2:
+        raise ConfigError("DOWNLOAD_OPTIONS['lasp_batch_max_files'] 必须是 >= 2 的整数。")
+
     return Options(
         download_dir=Path(raw_dir).expanduser(),
         source_priority=source_priority,
@@ -396,6 +409,10 @@ def validate_options(raw: dict) -> Options:
         lasp_min_request_interval_seconds=_require_nonnegative_number(
             raw, "lasp_min_request_interval_seconds"
         ),
+        lasp_batch_enabled=_require_bool(raw, "lasp_batch_enabled"),
+        lasp_batch_target_mib=lasp_batch_target_mib,
+        lasp_batch_max_mib=lasp_batch_max_mib,
+        lasp_batch_max_files=lasp_batch_max_files,
         max_concurrent_was_limited=configured > MAX_CONCURRENT_LIMIT,
         configured_max_concurrent=configured,
     )
@@ -448,6 +465,10 @@ DEFAULT_TREE_OPTIONS = {
     "max_concurrent": 5,
     "max_retries": 5,
     "lasp_min_request_interval_seconds": 5,
+    "lasp_batch_enabled": True,
+    "lasp_batch_target_mib": 300,
+    "lasp_batch_max_mib": 500,
+    "lasp_batch_max_files": 12,
     "timeout_seconds": 60,
     "confirm_before_download": True,
     "resume": True,
@@ -469,6 +490,10 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         "$file_glob",
         "$source_priority",
         "$lasp_min_request_interval_seconds",
+        "$lasp_batch_enabled",
+        "$lasp_batch_target_mib",
+        "$lasp_batch_max_mib",
+        "$lasp_batch_max_files",
     }
     unknown_controls: list[str] = []
 
@@ -482,6 +507,15 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         options_raw["source_priority"] = raw["$source_priority"]
     if "$lasp_min_request_interval_seconds" in raw:
         options_raw["lasp_min_request_interval_seconds"] = raw["$lasp_min_request_interval_seconds"]
+    for field in (
+        "lasp_batch_enabled",
+        "lasp_batch_target_mib",
+        "lasp_batch_max_mib",
+        "lasp_batch_max_files",
+    ):
+        control = f"${field}"
+        if control in raw:
+            options_raw[field] = raw[control]
     options = validate_options(options_raw)
 
     root_range = (
@@ -523,6 +557,13 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$lasp_min_request_interval_seconds" and parts:
                     raise ConfigError("$lasp_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
+                if key in {
+                    "$lasp_batch_enabled",
+                    "$lasp_batch_target_mib",
+                    "$lasp_batch_max_mib",
+                    "$lasp_batch_max_files",
+                } and parts:
+                    raise ConfigError(f"{key} 只能写在 DOWNLOAD_TREE 根节点。")
                 continue
             clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
             children.append((clean, child))

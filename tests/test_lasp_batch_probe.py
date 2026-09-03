@@ -115,6 +115,18 @@ class ZipInspectionTests(OfflineTestCase):
         self.assertEqual(tuple(sorted(unsafe_names)), report.unsafe_paths)
         self.assertFalse(report.suitable)
 
+    def test_unsafe_directory_entry_is_reported(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = Path(temp_dir.name) / "unsafe-directory.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("../escape/", b"")
+            archive.writestr(FILE_A, b"a")
+            archive.writestr(FILE_B, b"b")
+        report = inspect_zip(path, [FILE_A, FILE_B])
+        self.assertEqual(("../escape/",), report.unsafe_paths)
+        self.assertFalse(report.suitable)
+
     def test_crc_failure_is_reported(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)

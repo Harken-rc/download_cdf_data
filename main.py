@@ -11,6 +11,7 @@ from pathlib import Path
 from core import (
     ConfigError,
     DownloadRunSummary,
+    DownloadTask,
     Options,
     PlanSummary,
     ResolveError,
@@ -25,6 +26,7 @@ from downloads import (
     LocalFileError,
     build_tasks,
     execute_downloads,
+    plan_lasp_batches,
 )
 from sources import ResolverSession, resolve_targets
 
@@ -78,6 +80,13 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
     console.print(f"  LASP 请求启动最小间隔: {options.lasp_min_request_interval_seconds:g}s")
+    if options.lasp_batch_enabled:
+        console.print(
+            f"  LASP MMS batch: 已启用，target {options.lasp_batch_target_mib} MiB，"
+            f"hard max {options.lasp_batch_max_mib} MiB，max files {options.lasp_batch_max_files}"
+        )
+    else:
+        console.print("  LASP MMS batch: 已禁用（使用 individual public/data）")
     ranges = list(dict.fromkeys((item.start_date, item.end_date) for item in targets))
     if len(ranges) == 1:
         start, end = ranges[0]
@@ -121,6 +130,26 @@ def print_target_plan(
         f"下载 {plan.need_download}，跳过 {skipped_plan_count(plan)}，预计 {size_text}，"
         f"时间外 {skipped_time}，日期未知 {skipped_undated}，来源 {source_label(source, target.parts[0].lower())}"
     )
+
+
+def print_lasp_batch_plan(tasks: list[DownloadTask], options: Options, console: Console) -> None:
+    plan = plan_lasp_batches(tasks, options)
+    need_download = sum(task.action == "download" for task in tasks)
+    individual_downloads = sum(task.action == "download" for task in plan.individual)
+    console.print(
+        f"  MMS LASP batch {'enabled' if options.lasp_batch_enabled else 'disabled'}: "
+        f"need download {need_download} files，batch groups {len(plan.batches)}，"
+        f"batch files {plan.batch_file_count}，individual fallback/planned files {individual_downloads}"
+    )
+    console.print(
+        f"  batch limits: target {options.lasp_batch_target_mib} MiB，"
+        f"hard max {options.lasp_batch_max_mib} MiB，max files {options.lasp_batch_max_files}"
+    )
+    for index, batch in enumerate(plan.batches[:5], 1):
+        expected = sum(task.size or 0 for task in batch)
+        console.print(f"    batch {index}: {len(batch)} files，expected {human_bytes(expected)}")
+    if len(plan.batches) > 5:
+        console.print(f"    ... 其余 {len(plan.batches) - 5} 个 batch")
 
 
 def print_final_summary(
@@ -228,6 +257,8 @@ def run_targets(
                 skipped_undated,
                 console,
             )
+            if source == "official" and target.parts[0].lower() == "mms":
+                print_lasp_batch_plan(tasks, options, console)
             if should_download:
                 try:
                     options.download_dir.mkdir(parents=True, exist_ok=True)
