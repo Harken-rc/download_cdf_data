@@ -15,6 +15,9 @@ USER_AGENT = "download-data-science-downloader/2.0 (public science data; polite 
 ALLOWED_FILE_SUFFIXES = (".cdf", ".cdf.gz", ".cef", ".cef.gz", ".tgz")
 VERSION_RE = re.compile(r"(?P<prefix>[_-])[vV](?P<version>\d+(?:[._]\d+)*)")
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}|19\d{2})([01]\d)([0-3]\d)(?!\d)")
+MMS_FILE_DATE_RE = re.compile(
+    r"_(?P<timestamp>(?:19|20)\d{6}(?:\d{6})?)_[vV](?=\d)"
+)
 
 
 class ConfigError(RuntimeError):
@@ -64,6 +67,7 @@ class Options:
     progress: bool
     cache_remote_listing: bool
     lasp_min_request_interval_seconds: float
+    nmdb_min_request_interval_seconds: float
     lasp_batch_enabled: bool
     lasp_batch_target_mib: int
     lasp_batch_max_mib: int
@@ -281,6 +285,41 @@ def logical_base_name(filename: str) -> str:
     return VERSION_RE.sub("", strip_data_suffix(filename))
 
 
+def mms_local_rel_path(dir_parts: tuple[str, ...], file_name: str) -> Path:
+    """Return the source-independent local archive path for an MMS file."""
+
+    product_parts = tuple(part.lower() for part in dir_parts)
+    if (
+        len(product_parts) >= 3
+        and re.fullmatch(r"\d{4}", product_parts[-3])
+        and re.fullmatch(r"\d{2}", product_parts[-2])
+        and re.fullmatch(r"\d{2}", product_parts[-1])
+    ):
+        product_parts = product_parts[:-3]
+    elif (
+        len(product_parts) >= 2
+        and re.fullmatch(r"\d{4}", product_parts[-2])
+        and re.fullmatch(r"\d{2}", product_parts[-1])
+    ):
+        product_parts = product_parts[:-2]
+    elif product_parts and re.fullmatch(r"\d{4}", product_parts[-1]):
+        product_parts = product_parts[:-1]
+
+    if not product_parts or product_parts[0] != "mms":
+        product_parts = ("mms", *product_parts)
+
+    match = MMS_FILE_DATE_RE.search(file_name)
+    if match is None:
+        raise ResolveError(f"MMS 文件名缺少 _YYYYMMDD_v 或 _YYYYMMDDhhmmss_v 日期: {file_name!r}")
+    timestamp = match.group("timestamp")
+    try:
+        file_day = datetime.strptime(timestamp[:8], "%Y%m%d").date()
+    except ValueError as exc:
+        raise ResolveError(f"MMS 文件名包含无效日期: {file_name!r}") from exc
+
+    return Path(*product_parts, f"{file_day.year:04d}", f"{file_day.month:02d}", file_name)
+
+
 def compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
     size = max(len(left), len(right))
     for index in range(size):
@@ -360,7 +399,7 @@ def validate_options(raw: dict) -> Options:
         "download_dir", "source_priority", "max_concurrent", "max_retries", "timeout_seconds",
         "confirm_before_download", "resume", "overwrite_lower_version", "progress", "cache_remote_listing",
         "lasp_min_request_interval_seconds", "lasp_batch_enabled", "lasp_batch_target_mib",
-        "lasp_batch_max_mib", "lasp_batch_max_files",
+        "lasp_batch_max_mib", "lasp_batch_max_files", "nmdb_min_request_interval_seconds",
     }
     missing = sorted(required - set(raw))
     unknown = sorted(set(raw) - required)
@@ -408,6 +447,9 @@ def validate_options(raw: dict) -> Options:
         cache_remote_listing=_require_bool(raw, "cache_remote_listing"),
         lasp_min_request_interval_seconds=_require_nonnegative_number(
             raw, "lasp_min_request_interval_seconds"
+        ),
+        nmdb_min_request_interval_seconds=_require_nonnegative_number(
+            raw, "nmdb_min_request_interval_seconds"
         ),
         lasp_batch_enabled=_require_bool(raw, "lasp_batch_enabled"),
         lasp_batch_target_mib=lasp_batch_target_mib,
@@ -465,6 +507,7 @@ DEFAULT_TREE_OPTIONS = {
     "max_concurrent": 5,
     "max_retries": 5,
     "lasp_min_request_interval_seconds": 5,
+    "nmdb_min_request_interval_seconds": 3,
     "lasp_batch_enabled": True,
     "lasp_batch_target_mib": 300,
     "lasp_batch_max_mib": 500,
@@ -490,6 +533,7 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         "$file_glob",
         "$source_priority",
         "$lasp_min_request_interval_seconds",
+        "$nmdb_min_request_interval_seconds",
         "$lasp_batch_enabled",
         "$lasp_batch_target_mib",
         "$lasp_batch_max_mib",
@@ -507,6 +551,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         options_raw["source_priority"] = raw["$source_priority"]
     if "$lasp_min_request_interval_seconds" in raw:
         options_raw["lasp_min_request_interval_seconds"] = raw["$lasp_min_request_interval_seconds"]
+    if "$nmdb_min_request_interval_seconds" in raw:
+        options_raw["nmdb_min_request_interval_seconds"] = raw["$nmdb_min_request_interval_seconds"]
     for field in (
         "lasp_batch_enabled",
         "lasp_batch_target_mib",
@@ -557,6 +603,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$lasp_min_request_interval_seconds" and parts:
                     raise ConfigError("$lasp_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
+                if key == "$nmdb_min_request_interval_seconds" and parts:
+                    raise ConfigError("$nmdb_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
                 if key in {
                     "$lasp_batch_enabled",
                     "$lasp_batch_target_mib",

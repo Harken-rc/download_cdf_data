@@ -1,12 +1,13 @@
 # 公共科学数据树形下载器
 
-这个程序用于读取和下载公开科学数据。通用任务使用 CDAWeb/SPDF 归档树；MMS 任务优先通过 LASP MMS SDC REST API 精确发现文件，并默认把适合的待下载 CDF 组合成中等大小的 `download/science` ZIP batch。不能安全进入 batch 或 batch 最终失败的文件，仍由已经稳定的 LASP `public/data` 单文件 backend 下载。它不假定通用归档目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
+这个程序用于读取和下载公开科学数据。通用任务使用 CDAWeb/SPDF 归档树；MMS 任务优先通过 LASP MMS SDC REST API 精确发现文件，并默认把适合的待下载 CDF 组合成中等大小的 `download/science` ZIP batch。不能安全进入 batch 或 batch 最终失败的文件，仍由已经稳定的 LASP `public/data` 单文件 backend 下载。NMDB 任务则直接生成官方 NEST 查询 URL，不遍历不存在的远程目录。它不假定通用归档目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
 
 程序只依赖 Python 标准库，支持：
 
 - 任意 CDAWeb 目录层级和文件类型；
 - 单一树形配置；
 - MMS SDC (LASP)、CDAWeb 与 SPDF 数据源回退；
+- NMDB 官方 NEST ASCII 查询、按年切分和响应内容校验；
 - 日期目录和常见日期文件名过滤；
 - 远程目录缓存、有限并发和重试；
 - MMS LASP 每文件独立实时速度、进度和 ETA；
@@ -18,7 +19,7 @@
 - `config.py`：唯一需要用户修改的文件，配置下载目录、时间范围和数据树。
 - `main.py`：唯一运行入口。
 - `core.py`：数据模型、配置校验和公共函数。
-- `sources.py`：CDAWeb/SPDF 目录读取、树遍历和日期过滤。
+- `sources.py`：CDAWeb/SPDF 目录读取、树遍历、日期过滤及官方查询型适配器。
 - `downloads.py`：本地计划、续传、校验和并发下载。
 - `lasp_limiter.py`：LASP host 级 4 请求硬上限、请求启动间隔和 429 全局冷却。
 - `lasp_progress.py`：LASP 单文件传输的本地进度采样和统一终端渲染。
@@ -57,6 +58,7 @@ DOWNLOAD_TREE = {
     "$time_range": ("2026-01-01", "2026-04-01"),
     "$source_priority": ["official", "cdaweb", "spdf"],
     "$lasp_min_request_interval_seconds": 5,
+    "$nmdb_min_request_interval_seconds": 3,
     "$lasp_batch_enabled": True,
     "$lasp_batch_target_mib": 300,
     "$lasp_batch_max_mib": 500,
@@ -80,6 +82,7 @@ DOWNLOAD_TREE = {
 - `$time_range` 是包含首尾日期的闭区间。
 - `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
 - `$lasp_min_request_interval_seconds` 限制 LASP 新请求的启动频率，默认 5 秒；它只作用于 MMS SDC (LASP)。
+- `$nmdb_min_request_interval_seconds` 限制 NMDB 新请求的启动频率，默认 3 秒；NMDB 下载始终串行。
 - `$lasp_batch_enabled` 默认 `True`。关闭后 MMS official 完全退回现有的 individual `public/data` downloader。
 - `$lasp_batch_target_mib` 默认 300 MiB，表示批次期望的源 CDF 总大小；`$lasp_batch_max_mib` 默认 500 MiB，是不可超过的硬限制；`$lasp_batch_max_files` 默认 12。
 - downloader 的默认通用并发仍为 5；MMS LASP 的 independent `public/data` 下载最多同时执行 4 个 curl，独立 limiter 还会硬性阻止第 5 个 LASP 请求。CDAWeb、SPDF 或 Cluster official 的并发能力不变。
@@ -88,13 +91,43 @@ DOWNLOAD_TREE = {
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
 - 本地完整保留 CDAWeb 相对路径，不重新组织目录。
 
-`official` 会按 mission 路由：MMS 使用 MMS SDC (LASP)，Cluster 使用 ESA CSA，其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始，不会误用 MMS 适配器。`$source_priority`、`$lasp_min_request_interval_seconds` 和 `$lasp_batch_*` 只能写在根节点。
+`official` 会按 mission 路由：MMS 使用 MMS SDC (LASP)，Cluster 使用 ESA CSA，NMDB 使用官方 NEST CGI；其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始，不会误用 MMS 适配器。`$source_priority`、`$lasp_min_request_interval_seconds`、`$nmdb_min_request_interval_seconds` 和 `$lasp_batch_*` 只能写在根节点。
 
 上例文件会保存为：
 
 ```text
 <download_dir>/mms/mms2/fgm/brst/l2/...
 ```
+
+### NMDB 官方数据
+
+NMDB 的树层级固定为 `nmdb/<tabchoice>/<dtype>/<station>`，例如：
+
+```python
+DOWNLOAD_TREE = {
+    "$download_dir": "~/Downloads",
+    "$time_range": ("2009-08-01", "2026-09-22"),
+    "$source_priority": ["official"],
+    "$nmdb_min_request_interval_seconds": 3,
+    "nmdb": {
+        "1h": {
+            "corr_for_efficiency": {
+                "OULU": {},
+                "SOPO": {},
+                "ATHN": {},
+            },
+        },
+    },
+}
+```
+
+`tabchoice` 可用 `1h`、`ori`、`revori`；`dtype` 可用 `corr_for_efficiency`、`corr_for_pressure`、`uncorrected`、`pressure_mbar`。台站代码必须是 3–6 位大写字母或数字。时间范围按自然年切分，首年和末年按实际边界裁剪；每个台站每年保存一个文件，例如：
+
+```text
+<download_dir>/nmdb/1h/corr_for_efficiency/OULU/nmdb_OULU_1h_corr_for_efficiency_2012.txt
+```
+
+NMDB 查询固定使用 `https://www.nmdb.eu/nest/draw_graph.php`、`wget=1`、`output=ascii` 和 `yunits=0`。下载完成后必须检测到 `QUERY RESULTS SUMMARY` 才会原子落盘；HTML 错误页会进入重试。只有查询头而没有数据行表示该台站该年无数据，文件仍会保留并记录 warning。
 
 ### 同时选择不同任务
 
@@ -242,6 +275,7 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 - LASP 的每次 Python 重试只启动一个 `curl --disable --retry 0` 进程；失败后保留本次新增的可信 `.part` 进度，下一次从最新断点继续，避免 curl 内部重试回退传输位置。
 - `max_retries` 是每个文件的 Python 总尝试预算；例如设为 5 时最多启动 5 个 curl subprocess，429 会先在当前 LASP source 内冷却重试，耗尽预算后才沿用既有 source fallback。
 - 文件先写入同目录的 `<filename>.part`，验证成功后再原子替换正式文件。
+- NMDB CGI 不支持 HTTP Range；NMDB 的旧 `.part` 不会续传，每次尝试都从零完整下载。
 - 续传元数据保存在 `<filename>.part.meta`。
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。
 - 校验标识变化、Range 无效或服务器不支持续传时会从头下载，不会把不同远程对象拼接到一起。
@@ -277,7 +311,7 @@ ZIP 内路径只用于额外一致性验证，不决定落盘位置。例如：
 
 ```text
 ZIP:   mms/data/mms1/edp/brst/l2/dce/2020/08/01/file.cdf
-final: <download_dir>/mms/mms1/edp/brst/l2/dce/2020/08/01/file.cdf
+final: <download_dir>/mms/mms1/edp/brst/l2/dce/2020/08/file.cdf
 ```
 
 最终路径始终由 `RemoteFile.local_rel_path` / `DownloadTask.local_path` 决定。batch staging 不复用、覆盖或 append 单文件的 `.cdf.part`；只有对应成员验证并成功提交 final 后，旧 single-file `.part` 和 `.part.meta` 才会清理。

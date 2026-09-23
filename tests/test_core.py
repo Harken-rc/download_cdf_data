@@ -105,6 +105,19 @@ class OptionsValidationTests(OfflineTestCase):
             raw["lasp_min_request_interval_seconds"] = 2.5
             self.assertEqual(2.5, validate_options(raw).lasp_min_request_interval_seconds)
 
+    def test_nmdb_request_interval_requires_a_nonnegative_finite_number(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for invalid in (True, -1, float("inf"), float("nan"), "3"):
+                with self.subTest(invalid=invalid):
+                    raw = self.valid_options(Path(temp_dir))
+                    raw["nmdb_min_request_interval_seconds"] = invalid
+                    with self.assertRaises(ConfigError):
+                        validate_options(raw)
+
+            raw = self.valid_options(Path(temp_dir))
+            raw["nmdb_min_request_interval_seconds"] = 1.5
+            self.assertEqual(1.5, validate_options(raw).nmdb_min_request_interval_seconds)
+
     def test_lasp_batch_limits_are_validated_together(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             raw = self.valid_options(Path(temp_dir))
@@ -172,6 +185,14 @@ class DownloadTreeTests(OfflineTestCase):
                 raw = {"$download_dir": "/tmp/data", "mms": {key: value, "mms1": {}}}
                 with self.assertRaises(ConfigError):
                     validate_download_tree(raw)
+
+    def test_nmdb_request_interval_is_root_only(self) -> None:
+        raw = {
+            "$download_dir": "/tmp/data",
+            "nmdb": {"$nmdb_min_request_interval_seconds": 1, "1h": {}},
+        }
+        with self.assertRaises(ConfigError):
+            validate_download_tree(raw)
 
     def test_tree_supports_paths_without_spacecraft_or_instrument(self) -> None:
         raw = {

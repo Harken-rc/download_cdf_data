@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import json
 import tempfile
+import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +12,17 @@ from urllib.parse import parse_qs, urlparse
 from unittest import mock
 
 import sources
-from core import DEFAULT_TREE_OPTIONS, DirectoryEntry, ResolveStats, SourceGroupUnavailable, UserTarget, validate_options
+import downloads
+from core import (
+    ConfigError,
+    DEFAULT_TREE_OPTIONS,
+    DirectoryEntry,
+    ResolveStats,
+    SourceGroupUnavailable,
+    UserTarget,
+    validate_options,
+)
+from downloads import build_tasks
 from sources import (
     DateTargetUnavailable,
     HttpDirectoryAdapter,
@@ -330,7 +342,7 @@ class MmsOfficialApiTests(OfflineTestCase):
         self.assertEqual("3.0.1", item.version_text)
         self.assertEqual((3, 0, 1), item.version)
         self.assertEqual(44927892, item.size)
-        self.assertEqual(Path("mms/mms1/edp/brst/l2/dce/2020/08/01") / file_name, item.local_rel_path)
+        self.assertEqual(Path("mms/mms1/edp/brst/l2/dce/2020/08") / file_name, item.local_rel_path)
         self.assertEqual(
             f"https://lasp.colorado.edu/mms/sdc/public/data/mms1/edp/brst/l2/dce/2020/08/01/{file_name}",
             item.remote_url,
@@ -367,7 +379,7 @@ class MmsOfficialApiTests(OfflineTestCase):
                 files = adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
 
         self.assertEqual(
-            Path("mms/mms1/edp/brst/l2/dce/2020/08/01") / file_name,
+            Path("mms/mms1/edp/brst/l2/dce/2020/08") / file_name,
             files[0].local_rel_path,
         )
 
@@ -486,6 +498,140 @@ class MmsOfficialApiTests(OfflineTestCase):
         self.assertEqual(2, limiter.acquire.call_count)
         self.assertEqual(2, limiter.release.call_count)
         sleep.assert_not_called()
+
+
+class MmsUnifiedLayoutTests(OfflineTestCase):
+    @staticmethod
+    def make_target(product_parts: tuple[str, ...], day: date) -> UserTarget:
+        parts = ("mms", *product_parts)
+        return UserTarget(parts, "/".join(parts), None, None, day, day)
+
+    @staticmethod
+    def official_file(root: Path, target: UserTarget, api_path: str, file_name: str):
+        adapter = sources.MmsOfficialSourceAdapter(
+            _make_options(root),
+            ResolveStats(),
+            mock.Mock(spec=logging.Logger),
+            LaspRequestLimiter(0),
+        )
+        info = json.dumps({"files": [{"file_name": file_name, "file_size": 10}]})
+        with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_path, info]):
+            return adapter.resolve_target(target)[0]
+
+    @staticmethod
+    def archive_file(
+        root: Path,
+        target: UserTarget,
+        rel_parts: tuple[str, ...],
+        file_name: str,
+    ):
+        adapter = sources.CdawebSourceAdapter(
+            _make_options(root), ResolveStats(), mock.Mock(spec=logging.Logger)
+        )
+        entry = DirectoryEntry(file_name, f"https://example.invalid/{file_name}", False, 10)
+        interval = sources._file_interval(file_name, rel_parts)
+        return adapter._remote_file(entry, rel_parts, target, explicit=False, interval=interval)
+
+    def test_brst_official_and_cdaweb_share_path_and_logical_key(self) -> None:
+        file_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
+        product = ("mms4", "edp", "brst", "l2", "dce")
+        target = self.make_target(product, date(2019, 1, 31))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            official = self.official_file(
+                root,
+                target,
+                f"mms/data/{'/'.join(product)}/2019/01/31/{file_name}",
+                file_name,
+            )
+            cdaweb = self.archive_file(root, target, ("mms", *product, "2019", "01"), file_name)
+
+        expected = Path("mms", *product, "2019", "01", file_name)
+        expected_key = (*expected.parts[:-1], "mms4_edp_brst_l2_dce_20190131235953")
+        self.assertEqual(expected, official.local_rel_path)
+        self.assertEqual(official.local_rel_path, cdaweb.local_rel_path)
+        self.assertEqual(expected_key, official.logical_key)
+        self.assertEqual(official.logical_key, cdaweb.logical_key)
+
+    def test_srvy_eight_digit_date_is_identical_across_sources(self) -> None:
+        file_name = "mms4_fgm_srvy_l2_20190131_v5.0.0.cdf"
+        product = ("mms4", "fgm", "srvy", "l2")
+        target = self.make_target(product, date(2019, 1, 31))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            official = self.official_file(
+                root,
+                target,
+                f"mms/data/{'/'.join(product)}/2019/01/{file_name}",
+                file_name,
+            )
+            cdaweb = self.archive_file(root, target, ("mms", *product, "2019", "01"), file_name)
+
+        self.assertEqual(official.local_rel_path, cdaweb.local_rel_path)
+        self.assertEqual(official.logical_key, cdaweb.logical_key)
+
+    def test_cross_month_file_uses_month_from_start_timestamp(self) -> None:
+        file_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
+        product = ("mms4", "edp", "brst", "l2", "dce")
+        target = self.make_target(product, date(2019, 1, 31))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            item = self.archive_file(
+                Path(temp_dir), target, ("mms", *product, "2019", "02"), file_name
+            )
+
+        self.assertEqual(Path("mms", *product, "2019", "01", file_name), item.local_rel_path)
+        self.assertEqual("2019", item.year)
+        self.assertEqual("01", item.month)
+
+    def test_remote_directory_case_does_not_change_mms_identity(self) -> None:
+        file_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
+        product = ("mms4", "edp", "brst", "l2", "dce")
+        target = self.make_target(product, date(2019, 1, 31))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            lower = self.archive_file(root, target, ("mms", *product, "2019", "01"), file_name)
+            upper = self.archive_file(
+                root,
+                target,
+                ("MMS", "MMS4", "EDP", "BRST", "L2", "DCE", "2019", "01"),
+                file_name,
+            )
+
+        self.assertEqual(lower.local_rel_path, upper.local_rel_path)
+        self.assertEqual(lower.logical_key, upper.logical_key)
+
+    def test_cdaweb_lower_version_is_skipped_when_official_higher_version_exists(self) -> None:
+        lower_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
+        higher_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.3.cdf"
+        product = ("mms4", "edp", "brst", "l2", "dce")
+        target = self.make_target(product, date(2019, 1, 31))
+        cdf_payload = b"\xcd\xf3\x00\x01\x00\x00\xff\xff" + (b"\x00" * 24)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            official = self.official_file(
+                root,
+                target,
+                f"mms/data/{'/'.join(product)}/2019/01/31/{higher_name}",
+                higher_name,
+            )
+            local_path = root / official.local_rel_path
+            local_path.parent.mkdir(parents=True)
+            local_path.write_bytes(cdf_payload)
+            cdaweb = self.archive_file(
+                root, target, ("mms", *product, "2019", "01"), lower_name
+            )
+
+            tasks, plan = build_tasks([cdaweb], _make_options(root))
+
+        self.assertEqual("3.0.2", cdaweb.version_text)
+        self.assertEqual((3, 0, 2), cdaweb.version)
+        self.assertEqual(1, len(tasks))
+        self.assertEqual("skip", tasks[0].action)
+        self.assertEqual("本地已有完整的更高版本", tasks[0].skip_reason)
+        self.assertFalse(any(task.action == "download" for task in tasks))
+        self.assertEqual(1, plan.skipped_newer_exists)
+        self.assertEqual(0, plan.need_download)
 
 
 class ResolverCacheTests(OfflineTestCase):
@@ -727,3 +873,276 @@ class SourceResponseValidationTests(OfflineTestCase):
                     adapter.tap_url = server.url
                     with self.assertRaises(SourceUnavailable):
                         adapter.fetch_csv("SELECT 1")
+
+
+class NmdbSourceAdapterTests(OfflineTestCase):
+    def make_target(
+        self,
+        station: str = "OULU",
+        start: date = date(2012, 3, 5),
+        end: date = date(2012, 3, 12),
+    ) -> UserTarget:
+        parts = ("nmdb", "1h", "corr_for_efficiency", station)
+        return UserTarget(parts, "/".join(parts), None, None, start, end)
+
+    def make_adapter(self, download_dir: Path):
+        return sources.NmdbSourceAdapter(
+            _make_options(download_dir),
+            ResolveStats(),
+            mock.Mock(spec=logging.Logger),
+        )
+
+    def test_url_contains_required_nmdb_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = sources.adapter_for(
+                "official",
+                "nmdb",
+                _make_options(Path(temp_dir)),
+                ResolveStats(),
+                mock.Mock(spec=logging.Logger),
+            )
+            self.assertIsInstance(adapter, sources.NmdbSourceAdapter)
+            remote = adapter.resolve_target(self.make_target())[0]
+
+        parsed = urlparse(remote.remote_url)
+        query = parse_qs(parsed.query)
+        self.assertEqual("https", parsed.scheme)
+        self.assertEqual("www.nmdb.eu", parsed.netloc)
+        self.assertEqual("/nest/draw_graph.php", parsed.path)
+        self.assertIn("stations[]=OULU", remote.remote_url)
+        self.assertEqual(["1"], query["wget"])
+        self.assertEqual(["OULU"], query["stations[]"])
+        self.assertEqual(["ascii"], query["output"])
+        self.assertEqual(["1h"], query["tabchoice"])
+        self.assertEqual(["corr_for_efficiency"], query["dtype"])
+        self.assertEqual(["bydate"], query["date_choice"])
+        self.assertEqual(["0"], query["yunits"])
+        self.assertEqual(["2012", "3", "5", "0", "0"], [
+            query["start_year"][0], query["start_month"][0], query["start_day"][0],
+            query["start_hour"][0], query["start_min"][0],
+        ])
+        self.assertEqual(["2012", "3", "12", "23", "59"], [
+            query["end_year"][0], query["end_month"][0], query["end_day"][0],
+            query["end_hour"][0], query["end_min"][0],
+        ])
+
+    def test_cross_year_range_is_split_and_clipped(self) -> None:
+        target = self.make_target(start=date(2011, 8, 1), end=date(2013, 2, 3))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            files = self.make_adapter(Path(temp_dir)).resolve_target(target)
+
+        self.assertEqual(["2011", "2012", "2013"], [item.year for item in files])
+        bounds = []
+        for item in files:
+            query = parse_qs(urlparse(item.remote_url).query)
+            bounds.append((
+                query["start_year"][0], query["start_month"][0], query["start_day"][0],
+                query["end_year"][0], query["end_month"][0], query["end_day"][0],
+            ))
+        self.assertEqual(
+            [
+                ("2011", "8", "1", "2011", "12", "31"),
+                ("2012", "1", "1", "2012", "12", "31"),
+                ("2013", "1", "1", "2013", "2", "3"),
+            ],
+            bounds,
+        )
+        self.assertEqual(
+            Path("nmdb/1h/corr_for_efficiency/OULU/nmdb_OULU_1h_corr_for_efficiency_2012.txt"),
+            files[1].local_rel_path,
+        )
+        self.assertEqual("official", files[1].source)
+        self.assertEqual("nmdb", files[1].mission)
+        self.assertIsNone(files[1].spacecraft)
+        self.assertIsNone(files[1].month)
+        self.assertIsNone(files[1].size)
+        self.assertIsNone(files[1].version)
+        self.assertIsNone(files[1].version_text)
+
+    def test_html_response_is_retried_and_not_committed(self) -> None:
+        requests = 0
+        range_headers: list[str | None] = []
+
+        def callback(handler):
+            nonlocal requests
+            requests += 1
+            range_headers.append(handler.headers.get("Range"))
+            send_response(handler, 200, b"<html>temporary error</html>", content_type="text/html")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            options = _make_options(Path(temp_dir))
+            adapter = sources.NmdbSourceAdapter(options, ResolveStats(), mock.Mock(spec=logging.Logger))
+            adapter.endpoint = server.url
+            remote = adapter.resolve_target(self.make_target())[0]
+            task = build_tasks([remote], options)[0][0]
+            task.temp_path.parent.mkdir(parents=True, exist_ok=True)
+            task.temp_path.write_bytes(b"old partial response")
+            downloads._write_resume_metadata(task.temp_path, task.remote_url, "ETag", '"old"')
+            logger = mock.Mock(spec=logging.Logger)
+            with mock.patch.object(downloads, "retry_wait", return_value=0), self.assertRaises(
+                downloads.TransientDownloadError
+            ):
+                downloads.download_from_url(
+                    task,
+                    task.remote_url,
+                    task.size,
+                    task.source,
+                    options,
+                    SimpleNamespace(print=lambda *_args, **_kwargs: None),
+                    logger,
+                    attempt_limit=2,
+                    nmdb_limiter=downloads.NmdbRequestLimiter(0),
+                )
+
+            self.assertEqual(2, requests)
+            self.assertEqual([None, None], range_headers)
+            self.assertFalse(task.local_path.exists())
+            self.assertFalse(task.temp_path.exists())
+            self.assertFalse(downloads._resume_metadata_path(task.temp_path).exists())
+
+    def test_header_only_response_is_kept_with_warning(self) -> None:
+        body = (
+            b"#_____________ QUERY RESULTS SUMMARY ____________________________________\n"
+            b"#\n#      STATION: OULU\n"
+        )
+
+        def callback(handler):
+            send_response(handler, 200, body, content_type="text/plain")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            options = _make_options(Path(temp_dir))
+            adapter = sources.NmdbSourceAdapter(options, ResolveStats(), mock.Mock(spec=logging.Logger))
+            adapter.endpoint = server.url
+            remote = adapter.resolve_target(self.make_target())[0]
+            task = build_tasks([remote], options)[0][0]
+            logger = mock.Mock(spec=logging.Logger)
+            written = downloads.download_from_url(
+                task,
+                task.remote_url,
+                task.size,
+                task.source,
+                options,
+                SimpleNamespace(print=lambda *_args, **_kwargs: None),
+                logger,
+                nmdb_limiter=downloads.NmdbRequestLimiter(0),
+            )
+
+            self.assertEqual(len(body), written)
+            self.assertEqual(body, task.local_path.read_bytes())
+            warning_messages = [str(call.args[0]) for call in logger.warning.call_args_list]
+            self.assertTrue(any("台站 OULU 年份 2012 无数据行" in text for text in warning_messages))
+
+    def test_nmdb_downloads_are_forced_to_one_worker(self) -> None:
+        active = 0
+        peak_active = 0
+        lock = threading.Lock()
+        body = (
+            b"#_____________ QUERY RESULTS SUMMARY ____________________________________\n"
+            b"2012-01-01 00:00:00; 95.541\n"
+        )
+
+        def callback(handler):
+            nonlocal active, peak_active
+            with lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                time.sleep(0.1)
+                send_response(handler, 200, body, content_type="text/plain")
+            finally:
+                with lock:
+                    active -= 1
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            raw = dict(DEFAULT_TREE_OPTIONS)
+            raw.update(
+                {
+                    "download_dir": temp_dir,
+                    "source_priority": ["official"],
+                    "max_concurrent": 5,
+                    "max_retries": 1,
+                    "timeout_seconds": 2,
+                    "confirm_before_download": False,
+                    "resume": True,
+                    "overwrite_lower_version": False,
+                    "progress": False,
+                    "cache_remote_listing": True,
+                    "nmdb_min_request_interval_seconds": 0,
+                }
+            )
+            options = validate_options(raw)
+            adapter = sources.NmdbSourceAdapter(options, ResolveStats(), mock.Mock(spec=logging.Logger))
+            adapter.endpoint = server.url
+            remote = adapter.resolve_target(
+                self.make_target(start=date(2012, 12, 31), end=date(2013, 1, 1))
+            )
+            tasks = build_tasks(remote, options)[0]
+            summary = downloads.execute_downloads(
+                tasks,
+                options,
+                SimpleNamespace(print=lambda *_args, **_kwargs: None),
+                mock.Mock(spec=logging.Logger),
+                nmdb_limiter=downloads.NmdbRequestLimiter(0),
+            )
+
+            self.assertEqual(2, summary.downloaded)
+            self.assertEqual(1, peak_active)
+
+    def test_no_data_html_is_skipped_without_retry(self) -> None:
+        requests = 0
+        body = (
+            b"<span class='message'>Sorry, no data available<br></span>"
+            b"<input type='button' name='back' value='Back' onClick='history.back()'>"
+        )
+
+        def callback(handler):
+            nonlocal requests
+            requests += 1
+            send_response(handler, 200, body, content_type="text/html")
+
+        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
+            raw = dict(DEFAULT_TREE_OPTIONS)
+            raw.update(
+                {
+                    "download_dir": temp_dir,
+                    "source_priority": ["official"],
+                    "max_concurrent": 1,
+                    "max_retries": 5,
+                    "timeout_seconds": 2,
+                    "confirm_before_download": False,
+                    "resume": True,
+                    "overwrite_lower_version": False,
+                    "progress": False,
+                    "cache_remote_listing": True,
+                    "nmdb_min_request_interval_seconds": 0,
+                }
+            )
+            options = validate_options(raw)
+            adapter = sources.NmdbSourceAdapter(options, ResolveStats(), mock.Mock(spec=logging.Logger))
+            adapter.endpoint = server.url
+            remote = adapter.resolve_target(
+                self.make_target(station="SOPO", start=date(2009, 8, 1), end=date(2009, 12, 31))
+            )[0]
+            task = build_tasks([remote], options)[0][0]
+            with mock.patch.object(downloads, "retry_wait", return_value=0):
+                result = downloads.execute_task(
+                    task,
+                    options,
+                    SimpleNamespace(print=lambda *_args, **_kwargs: None),
+                    mock.Mock(spec=logging.Logger),
+                    threading.Event(),
+                    nmdb_limiter=downloads.NmdbRequestLimiter(0),
+                )
+
+            self.assertEqual("skipped", result.status)
+            self.assertEqual("NMDB 该时段无数据", result.message)
+            self.assertEqual(1, requests)
+            self.assertFalse(task.local_path.exists())
+            self.assertFalse(task.temp_path.exists())
+
+    def test_invalid_station_code_is_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = self.make_adapter(Path(temp_dir))
+            for station in ("oulu", "AB", "TOOLONG"):
+                with self.subTest(station=station), self.assertRaises(ConfigError):
+                    adapter.resolve_target(self.make_target(station=station))

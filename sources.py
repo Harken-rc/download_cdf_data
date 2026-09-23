@@ -33,8 +33,8 @@ from core import (
     SourceUnavailable,
     SourceGroupUnavailable,
     UserTarget,
-    infer_year_month,
     logical_base_name,
+    mms_local_rel_path,
     normalize_key,
     parse_size_text,
     parse_version,
@@ -363,9 +363,18 @@ class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
     ) -> RemoteFile:
         if explicit:
             interval = _file_interval(entry.name, rel_parts)
-        year = f"{interval[0].year:04d}" if interval is not None else None
-        month = f"{interval[0].month:02d}" if interval is not None else None
-        local_rel_path = Path(*rel_parts) / entry.name
+        is_mms = bool(target.parts) and target.parts[0].lower() == "mms"
+        if is_mms:
+            local_rel_path = mms_local_rel_path(rel_parts, entry.name)
+            year, month = local_rel_path.parts[-3:-1]
+            logical_key = (*local_rel_path.parts[:-1], logical_base_name(entry.name))
+            version_text, version = parse_version(entry.name)
+        else:
+            year = f"{interval[0].year:04d}" if interval is not None else None
+            month = f"{interval[0].month:02d}" if interval is not None else None
+            local_rel_path = Path(*rel_parts) / entry.name
+            logical_key = (*rel_parts, entry.name)
+            version_text, version = None, None
         return RemoteFile(
             source=self.source,
             mission=target.parts[0],
@@ -377,10 +386,10 @@ class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
             file_name=entry.name,
             year=year,
             month=month,
-            version_text=None,
-            version=None,
+            version_text=version_text,
+            version=version,
             size=entry.size,
-            logical_key=(*rel_parts, entry.name),
+            logical_key=logical_key,
         )
 
 
@@ -651,9 +660,9 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
                 if file_day is None or not (target.start_date <= file_day <= target.end_date):
                     continue
 
-            local_rel_path = Path("mms", *archive_parts)
+            local_rel_path = mms_local_rel_path(archive_parts[:-1], file_name)
             version_text, version = parse_version(file_name)
-            year, month = infer_year_month(file_name, archive_parts[:-1], None, None)
+            year, month = local_rel_path.parts[-3:-1]
             encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in archive_parts)
             remote_url = f"{self.root_url.rstrip('/')}/{encoded_path}"
             files.append(
@@ -806,6 +815,93 @@ class EsaCsaSourceAdapter:
         return files
 
 
+NMDB_TABCHOICES = {"1h", "ori", "revori"}
+NMDB_DTYPES = {
+    "corr_for_efficiency",
+    "corr_for_pressure",
+    "uncorrected",
+    "pressure_mbar",
+}
+NMDB_STATION_RE = re.compile(r"^[A-Z0-9]{3,6}$")
+
+
+class NmdbSourceAdapter:
+    """按台站和自然年生成 NMDB ASCII 查询，不尝试遍历远程目录。"""
+
+    source = "official"
+    endpoint = "https://www.nmdb.eu/nest/draw_graph.php"
+
+    def __init__(self, options: Options, stats: ResolveStats, logger: logging.Logger) -> None:
+        self.options = options
+        self.stats = stats
+        self.logger = logger
+
+    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
+        if len(target.parts) != 4 or target.parts[0].lower() != "nmdb":
+            raise ConfigError(
+                "NMDB 目标必须写成 nmdb/<tabchoice>/<dtype>/<station>。"
+            )
+        mission, tabchoice, dtype, station = target.parts
+        if tabchoice not in NMDB_TABCHOICES:
+            raise ConfigError(
+                f"NMDB tabchoice 不支持 {tabchoice!r}，可用值为 {sorted(NMDB_TABCHOICES)}。"
+            )
+        if dtype not in NMDB_DTYPES:
+            raise ConfigError(f"NMDB dtype 不支持 {dtype!r}，可用值为 {sorted(NMDB_DTYPES)}。")
+        if NMDB_STATION_RE.fullmatch(station) is None:
+            raise ConfigError(f"NMDB 台站代码必须匹配 ^[A-Z0-9]{{3,6}}$: {station!r}")
+
+        start, end = target_date_bounds(target)
+        if start is None or end is None:
+            raise ConfigError(f"NMDB 需要明确的 $time_range: {target.user_path}")
+
+        local_parts = (mission.lower(), tabchoice, dtype, station)
+        files: list[RemoteFile] = []
+        for year in range(start.year, end.year + 1):
+            fragment_start = max(start, date(year, 1, 1))
+            fragment_end = min(end, date(year, 12, 31))
+            params = (
+                ("wget", "1"),
+                ("stations[]", station),
+                ("output", "ascii"),
+                ("tabchoice", tabchoice),
+                ("dtype", dtype),
+                ("date_choice", "bydate"),
+                ("start_year", str(fragment_start.year)),
+                ("start_month", str(fragment_start.month)),
+                ("start_day", str(fragment_start.day)),
+                ("start_hour", "0"),
+                ("start_min", "0"),
+                ("end_year", str(fragment_end.year)),
+                ("end_month", str(fragment_end.month)),
+                ("end_day", str(fragment_end.day)),
+                ("end_hour", "23"),
+                ("end_min", "59"),
+                ("yunits", "0"),
+            )
+            remote_url = f"{self.endpoint}?{urllib.parse.urlencode(params, safe='[]')}"
+            file_name = f"nmdb_{station}_{tabchoice}_{dtype}_{year}.txt"
+            files.append(
+                RemoteFile(
+                    source=self.source,
+                    mission="nmdb",
+                    spacecraft=None,
+                    user_path=target.user_path,
+                    resolved_remote_dir=self.endpoint,
+                    remote_url=remote_url,
+                    local_rel_path=Path(*local_parts) / file_name,
+                    file_name=file_name,
+                    year=str(year),
+                    month=None,
+                    version_text=None,
+                    version=None,
+                    size=None,
+                    logical_key=(*local_parts, file_name),
+                )
+            )
+        return files
+
+
 def adapter_for(
     source: str,
     mission: str,
@@ -825,6 +921,8 @@ def adapter_for(
         return MmsOfficialSourceAdapter(options, stats, logger, lasp_limiter, console)
     if source == "official" and mission == "cluster":
         return EsaCsaSourceAdapter(options, stats, logger)
+    if source == "official" and mission == "nmdb":
+        return NmdbSourceAdapter(options, stats, logger)
     raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
 
 
@@ -890,6 +988,8 @@ def _source_label(source: str, mission: str | None = None) -> str:
         return "MMS SDC (LASP)"
     if source == "official" and mission == "cluster":
         return "ESA CSA"
+    if source == "official" and mission == "nmdb":
+        return "NMDB"
     return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
 
 

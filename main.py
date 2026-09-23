@@ -24,6 +24,7 @@ from downloads import (
     DownloadError,
     DownloadSourceUnavailable,
     LocalFileError,
+    NmdbRequestLimiter,
     build_tasks,
     execute_downloads,
     plan_lasp_batches,
@@ -63,12 +64,14 @@ def source_label(source: str, mission: str | None = None) -> str:
         return "MMS SDC (LASP)"
     if source == "official" and mission == "cluster":
         return "ESA CSA"
+    if source == "official" and mission == "nmdb":
+        return "NMDB"
     return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
 
 
 def target_source_priority(target: UserTarget, options: Options) -> tuple[str, ...]:
     mission = target.parts[0].lower()
-    if mission in {"mms", "cluster"}:
+    if mission in {"mms", "cluster", "nmdb"}:
         return options.source_priority
     return tuple(source for source in options.source_priority if source != "official")
 
@@ -82,6 +85,10 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
     console.print(f"  MMS LASP individual 最大活动传输: {LASP_MAX_CONCURRENT_REQUESTS}")
     console.print(f"  LASP 请求启动最小间隔: {options.lasp_min_request_interval_seconds:g}s")
+    if "nmdb" in missions:
+        console.print(
+            f"  NMDB 请求启动最小间隔: {options.nmdb_min_request_interval_seconds:g}s，强制串行"
+        )
     if options.lasp_batch_enabled:
         console.print(
             f"  LASP MMS batch: 已启用，target {options.lasp_batch_target_mib} MiB，"
@@ -190,6 +197,7 @@ def run_targets(
     logger: logging.Logger,
 ) -> int:
     session = ResolverSession(options, logger, console)
+    nmdb_limiter = NmdbRequestLimiter(options.nmdb_min_request_interval_seconds)
     overall = DownloadRunSummary()
     plan_totals = {
         "remote": 0,
@@ -203,7 +211,9 @@ def run_targets(
     for target_index, target in enumerate(targets, 1):
         target_sources = target_source_priority(target, options)
         if not target_sources:
-            raise ResolveError(f"{target.user_path} 没有适用的数据源；Official 只支持 MMS 和 Cluster。")
+            raise ResolveError(
+                f"{target.user_path} 没有适用的数据源；Official 只支持 MMS、Cluster 和 NMDB。"
+            )
         active_source_index = 0
         source_errors: list[str] = []
         completed = False
@@ -271,6 +281,7 @@ def run_targets(
                         logger,
                         label=target.user_path,
                         lasp_limiter=session.lasp_limiter,
+                        nmdb_limiter=nmdb_limiter,
                     )
                 except OSError as exc:
                     raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
