@@ -640,9 +640,15 @@ class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
                 "MMS SDC file_names 与 file_info 返回的文件集合不一致，拒绝生成不完整下载计划。"
             )
         if payload.get("files_were_truncated") is True:
-            self.logger.info(
-                "MMS SDC reports files_were_truncated=true; file_names/file_info sets match; "
-                "using individual public/data URLs"
+            query_start = params.get("start_date", "未指定")
+            query_end = params.get("end_date")
+            if query_end is not None:
+                query_end = (date.fromisoformat(query_end) - timedelta(days=1)).isoformat()
+            else:
+                query_end = "未指定"
+            raise ResolveError(
+                f"MMS SDC target {target.user_path} 查询日期范围 {query_start} -> {query_end} "
+                "的结果被截断，不能生成完整的下载计划。"
             )
 
         files: list[RemoteFile] = []

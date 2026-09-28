@@ -17,6 +17,7 @@ from core import (
     ResolveError,
     SourceGroupUnavailable,
     UserTarget,
+    expand_targets_by_month,
     human_bytes,
     validate_download_tree,
 )
@@ -330,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         logger, log_path = setup_logger()
         options, targets = validate_download_tree(load_config())
+        monthly_targets = expand_targets_by_month(targets)
         print_config_summary(options, targets, console)
         print_target_summary(targets, console)
         logger.info("config parsed download_dir=%s sources=%s targets=%s", options.download_dir, options.source_priority, len(targets))
@@ -343,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         else:
             should_download = True
-        return run_targets(targets, options, should_download, log_path, console, logger)
+        return run_targets(monthly_targets, options, should_download, log_path, console, logger)
     except (ConfigError, ResolveError) as exc:
         console.print(f"ERROR: {exc}", file=sys.stderr)
         if "logger" in locals():

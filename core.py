@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
@@ -263,6 +263,47 @@ def split_target_date(parts: tuple[str, ...]) -> tuple[tuple[str, ...], str | No
     if parts and is_year_key(parts[-1]):
         return parts[:-1], parts[-1], None
     return parts, None, None
+
+
+def expand_targets_by_month(targets: Iterable[UserTarget]) -> list[UserTarget]:
+    """Split eligible targets into consecutive monthly date ranges."""
+
+    expanded: list[UserTarget] = []
+    for target in targets:
+        _path_parts, year, _month = split_target_date(target.parts)
+        has_explicit_day = (
+            len(target.parts) >= 3
+            and is_year_key(target.parts[-3])
+            and is_month_key(target.parts[-2])
+            and re.fullmatch(r"0[1-9]|[12]\d|3[01]", target.parts[-1]) is not None
+        )
+        has_file_extension = bool(target.parts and Path(target.parts[-1]).suffix)
+        if (
+            target.start_date is None
+            or target.end_date is None
+            or year is not None
+            or has_explicit_day
+            or has_file_extension
+        ):
+            expanded.append(target)
+            continue
+
+        current = date(target.start_date.year, target.start_date.month, 1)
+        while current <= target.end_date:
+            next_month = (
+                date(current.year + 1, 1, 1)
+                if current.month == 12
+                else date(current.year, current.month + 1, 1)
+            )
+            expanded.append(
+                replace(
+                    target,
+                    start_date=max(target.start_date, current),
+                    end_date=min(target.end_date, next_month - timedelta(days=1)),
+                )
+            )
+            current = next_month
+    return expanded
 
 
 def parse_version(filename: str) -> tuple[str | None, tuple[int, ...] | None]:

@@ -1032,11 +1032,12 @@ def _validate_and_stage_batch(
                 normalized = info.filename.replace("\\", "/")
                 parts = PurePosixPath(normalized).parts
                 if len(parts) != 1:
-                    try:
-                        local_rel = task.local_path.relative_to(options.download_dir)
-                    except ValueError as exc:
-                        raise LocalFileError(f"batch 目标路径越出 download_dir: {task.local_path}") from exc
-                    expected_rest = local_rel.parts[1:] if local_rel.parts[:1] == ("mms",) else ()
+                    remote_path = urllib.parse.urlparse(task.remote_url).path
+                    expected_rest = tuple(
+                        urllib.parse.unquote(part)
+                        for part in remote_path.split("/public/data/", 1)[-1].split("/")
+                        if part
+                    )
                     if parts[:2] != ("mms", "data") or tuple(parts[2:]) != expected_rest:
                         raise BatchValidationError(
                             f"ZIP entry 与 DownloadTask.local_path 不一致: {info.filename!r} -> {task.local_path}"

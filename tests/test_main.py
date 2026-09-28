@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -68,6 +69,35 @@ class MainContractTests(OfflineTestCase):
             code = main.main(["--dry-run"])
         self.assertEqual(0, code)
         self.assertFalse(run.call_args.args[2])
+
+    def test_main_prints_original_targets_and_runs_monthly_targets(self) -> None:
+        tree = _tree(("ace", "mag"))
+        tree["$time_range"] = ("2024-01-15", "2024-03-10")
+        logger = mock.Mock(spec=logging.Logger)
+        with mock.patch.object(
+            main, "setup_logger", return_value=(logger, Path("test.log"))
+        ), mock.patch.object(main, "load_config", return_value=tree), mock.patch.object(
+            main, "print_config_summary"
+        ) as config_summary, mock.patch.object(
+            main, "print_target_summary"
+        ) as target_summary, mock.patch.object(
+            main, "run_targets", return_value=0
+        ) as run:
+            code = main.main(["--dry-run"])
+
+        self.assertEqual(0, code)
+        original_targets = config_summary.call_args.args[1]
+        self.assertIs(original_targets, target_summary.call_args.args[0])
+        self.assertEqual(1, len(original_targets))
+        monthly_targets = run.call_args.args[0]
+        self.assertEqual(
+            [
+                (date(2024, 1, 15), date(2024, 1, 31)),
+                (date(2024, 2, 1), date(2024, 2, 29)),
+                (date(2024, 3, 1), date(2024, 3, 10)),
+            ],
+            [(item.start_date, item.end_date) for item in monthly_targets],
+        )
 
     def test_dry_run_prints_batch_plan_without_starting_transfer(self) -> None:
         options, targets = validate_download_tree(_tree(("mms", "mms1", "edp", "brst", "l2", "dce")))
@@ -157,6 +187,46 @@ class MainContractTests(OfflineTestCase):
             ],
             calls,
         )
+
+    def test_each_month_restarts_from_official_and_uses_expanded_plan_total(self) -> None:
+        tree = _tree(("mms", "mms1", "fgm", "brst", "l2"))
+        tree["$time_range"] = ("2024-01-01", "2024-02-29")
+        options, targets = validate_download_tree(tree)
+        monthly_targets = main.expand_targets_by_month(targets)
+        calls: list[tuple[date, str]] = []
+
+        def fake_resolve(items, *_args, **kwargs):
+            target = items[0]
+            source = kwargs["source"]
+            calls.append((target.start_date, source))
+            if target.start_date == date(2024, 1, 1) and source == "official":
+                raise SourceGroupUnavailable(source, target.user_path, "temporary failure")
+            return [], kwargs["session"].stats
+
+        output = io.StringIO()
+        with mock.patch.object(
+            main, "resolve_targets", side_effect=fake_resolve
+        ), contextlib.redirect_stdout(output):
+            code = main.run_targets(
+                monthly_targets,
+                options,
+                False,
+                Path("test.log"),
+                main.Console(),
+                mock.Mock(spec=logging.Logger),
+            )
+
+        self.assertEqual(0, code)
+        self.assertEqual(
+            [
+                (date(2024, 1, 1), "official"),
+                (date(2024, 1, 1), "cdaweb"),
+                (date(2024, 2, 1), "official"),
+            ],
+            calls,
+        )
+        self.assertIn("[计划 1/2]", output.getvalue())
+        self.assertIn("[计划 2/2]", output.getvalue())
 
     def test_mms_official_success_does_not_probe_fallbacks(self) -> None:
         options, targets = validate_download_tree(_tree(("mms", "mms1", "fgm", "brst", "l2")))

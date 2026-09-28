@@ -362,7 +362,7 @@ class MmsOfficialApiTests(OfflineTestCase):
         self.assertEqual([names[1]], [item.file_name for item in selected])
         self.assertEqual(1, adapter.stats.remote_lower_versions_skipped)
 
-    def test_documented_bare_filename_response_is_supported(self) -> None:
+    def test_truncated_result_is_rejected_with_target_and_date_range(self) -> None:
         file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
         info = json.dumps({
             "files": [{
@@ -376,12 +376,14 @@ class MmsOfficialApiTests(OfflineTestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             adapter = self.make_adapter(Path(temp_dir))
             with mock.patch.object(adapter, "_fetch_api_text", side_effect=[file_name, info]):
-                files = adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
+                with self.assertRaises(ResolveError) as caught:
+                    adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
 
-        self.assertEqual(
-            Path("mms/mms1/edp/brst/l2/dce/2020/08") / file_name,
-            files[0].local_rel_path,
-        )
+        message = str(caught.exception)
+        self.assertIn("mms/mms1/edp/brst/l2/dce", message)
+        self.assertIn("2020-08-01 -> 2020-08-31", message)
+        self.assertIn("结果被截断", message)
+        self.assertIn("不能生成完整的下载计划", message)
 
     def test_file_names_and_file_info_mismatch_is_rejected(self) -> None:
         name_from_paths = "mms1_fgm_brst_l2_20200801075533_v5.253.0.cdf"

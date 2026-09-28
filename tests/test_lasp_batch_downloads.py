@@ -74,7 +74,7 @@ class LaspBatchTests(OfflineTestCase):
             spacecraft="mms1",
             user_path="mms/mms1/edp/brst/l2/dce",
             resolved_remote_dir="https://lasp.colorado.edu/mms/data/",
-            remote_url=f"https://lasp.colorado.edu/mms/sdc/public/data/{name}",
+            remote_url=f"https://lasp.colorado.edu/mms/sdc/public/data/mms1/edp/brst/l2/dce/2020/08/01/{name}",
             local_path=local_path,
             temp_path=local_path.with_name(local_path.name + ".part"),
             file_name=name,

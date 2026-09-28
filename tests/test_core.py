@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import copy
 import tempfile
+from datetime import date
 from pathlib import Path
 
 from core import (
     ConfigError,
     DEFAULT_TREE_OPTIONS,
+    UserTarget,
     compare_versions,
+    expand_targets_by_month,
     parse_size_text,
     validate_download_tree,
     validate_options,
@@ -242,6 +245,99 @@ class DownloadTreeTests(OfflineTestCase):
         raw = {"$download_dir": "/tmp/data", "$mystery": True, "ace": {}}
         with self.assertRaises(ConfigError):
             validate_download_tree(raw)
+
+    def test_targets_expand_by_month_without_changing_other_fields(self) -> None:
+        target = UserTarget(
+            parts=("ace", "mag"),
+            user_path="ace/mag",
+            year=None,
+            month=None,
+            start_date=date(2020, 8, 15),
+            end_date=date(2020, 12, 10),
+            file_glob="*.cdf",
+        )
+
+        expanded = expand_targets_by_month([target])
+
+        self.assertEqual(
+            [
+                (date(2020, 8, 15), date(2020, 8, 31)),
+                (date(2020, 9, 1), date(2020, 9, 30)),
+                (date(2020, 10, 1), date(2020, 10, 31)),
+                (date(2020, 11, 1), date(2020, 11, 30)),
+                (date(2020, 12, 1), date(2020, 12, 10)),
+            ],
+            [(item.start_date, item.end_date) for item in expanded],
+        )
+        for item in expanded:
+            self.assertEqual(target.parts, item.parts)
+            self.assertEqual(target.user_path, item.user_path)
+            self.assertEqual(target.year, item.year)
+            self.assertEqual(target.month, item.month)
+            self.assertEqual(target.file_glob, item.file_glob)
+
+    def test_month_expansion_preserves_target_order(self) -> None:
+        first = UserTarget(
+            ("ace", "mag"), "ace/mag", None, None, date(2024, 1, 1), date(2024, 2, 29)
+        )
+        second = UserTarget(
+            ("omni", "hourly"),
+            "omni/hourly",
+            None,
+            None,
+            date(2024, 3, 1),
+            date(2024, 4, 30),
+        )
+
+        expanded = expand_targets_by_month([first, second])
+
+        self.assertEqual(
+            ["ace/mag", "ace/mag", "omni/hourly", "omni/hourly"],
+            [item.user_path for item in expanded],
+        )
+
+    def test_month_expansion_keeps_ineligible_targets_unchanged(self) -> None:
+        targets = [
+            UserTarget(("ace", "mag"), "ace/mag", None, None),
+            UserTarget(
+                ("ace", "mag", "2020"),
+                "ace/mag/2020",
+                None,
+                None,
+                date(2020, 1, 1),
+                date(2020, 12, 31),
+            ),
+            UserTarget(
+                ("ace", "mag", "2020", "08"),
+                "ace/mag/2020/08",
+                None,
+                None,
+                date(2020, 8, 1),
+                date(2020, 8, 31),
+            ),
+            UserTarget(
+                ("ace", "mag", "2020", "08", "15"),
+                "ace/mag/2020/08/15",
+                None,
+                None,
+                date(2020, 8, 1),
+                date(2020, 9, 30),
+            ),
+            UserTarget(
+                ("ace", "file.cdf.gz"),
+                "ace/file.cdf.gz",
+                None,
+                None,
+                date(2020, 8, 1),
+                date(2020, 9, 30),
+            ),
+        ]
+
+        expanded = expand_targets_by_month(targets)
+
+        self.assertEqual(targets, expanded)
+        for original, result in zip(targets, expanded):
+            self.assertIs(original, result)
 
 
 class ParsingTests(OfflineTestCase):
