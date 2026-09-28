@@ -296,6 +296,38 @@ class DownloadTreeTests(OfflineTestCase):
             [item.user_path for item in expanded],
         )
 
+    def test_month_expansion_sorts_targets_by_month(self) -> None:
+        mms1 = UserTarget(
+            ("mms", "mms1", "fgm", "srvy", "l2"),
+            "mms/mms1/fgm/srvy/l2",
+            None,
+            None,
+            date(2021, 7, 15),
+            date(2021, 9, 30),
+        )
+        mms2 = UserTarget(
+            ("mms", "mms2", "fgm", "srvy", "l2"),
+            "mms/mms2/fgm/srvy/l2",
+            None,
+            None,
+            date(2021, 6, 1),
+            date(2021, 8, 31),
+        )
+
+        expanded = expand_targets_by_month([mms1, mms2])
+
+        self.assertEqual(
+            [
+                ("mms/mms2/fgm/srvy/l2", date(2021, 6, 1), date(2021, 6, 30)),
+                ("mms/mms1/fgm/srvy/l2", date(2021, 7, 15), date(2021, 7, 31)),
+                ("mms/mms2/fgm/srvy/l2", date(2021, 7, 1), date(2021, 7, 31)),
+                ("mms/mms1/fgm/srvy/l2", date(2021, 8, 1), date(2021, 8, 31)),
+                ("mms/mms2/fgm/srvy/l2", date(2021, 8, 1), date(2021, 8, 31)),
+                ("mms/mms1/fgm/srvy/l2", date(2021, 9, 1), date(2021, 9, 30)),
+            ],
+            [(item.user_path, item.start_date, item.end_date) for item in expanded],
+        )
+
     def test_month_expansion_keeps_ineligible_targets_unchanged(self) -> None:
         targets = [
             UserTarget(("ace", "mag"), "ace/mag", None, None),

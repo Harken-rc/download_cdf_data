@@ -266,7 +266,7 @@ def split_target_date(parts: tuple[str, ...]) -> tuple[tuple[str, ...], str | No
 
 
 def expand_targets_by_month(targets: Iterable[UserTarget]) -> list[UserTarget]:
-    """Split eligible targets into consecutive monthly date ranges."""
+    """Split eligible targets into monthly ranges and sort them month-first."""
 
     expanded: list[UserTarget] = []
     for target in targets:
@@ -303,6 +303,11 @@ def expand_targets_by_month(targets: Iterable[UserTarget]) -> list[UserTarget]:
                 )
             )
             current = next_month
+    expanded.sort(
+        key=lambda target: (0, 0, 0)
+        if target.start_date is None
+        else (1, target.start_date.year, target.start_date.month)
+    )
     return expanded
 
 
