@@ -5,7 +5,6 @@ import io
 import logging
 from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 import main
@@ -99,30 +98,6 @@ class MainContractTests(OfflineTestCase):
             [(item.start_date, item.end_date) for item in monthly_targets],
         )
 
-    def test_dry_run_prints_batch_plan_without_starting_transfer(self) -> None:
-        options, targets = validate_download_tree(_tree(("mms", "mms1", "edp", "brst", "l2", "dce")))
-        tasks = [
-            SimpleNamespace(
-                action="download",
-                source="official",
-                mission="mms",
-                size=200 * 1024 * 1024,
-                file_name=f"file_{index}.cdf",
-            )
-            for index in range(2)
-        ]
-        plan = PlanSummary(2, 0, 0, 0, 2, 0, 0, 400 * 1024 * 1024)
-        output = io.StringIO()
-        with mock.patch.object(main, "resolve_targets", return_value=([mock.Mock()], mock.Mock())), mock.patch.object(
-            main, "build_tasks", return_value=(tasks, plan)
-        ), mock.patch.object(main, "execute_downloads", side_effect=AssertionError("dry-run must not transfer")), contextlib.redirect_stdout(output):
-            code = main.run_targets(
-                targets, options, False, Path("test.log"), main.Console(), mock.Mock(spec=logging.Logger)
-            )
-        self.assertEqual(0, code)
-        self.assertIn("MMS LASP batch enabled", output.getvalue())
-        self.assertIn("batch groups 1", output.getvalue())
-
     def test_tree_targets_are_processed_in_declared_order(self) -> None:
         options, targets = validate_download_tree(_tree(("ace", "mag"), ("omni", "high_res_omni")))
         calls: list[str] = []
@@ -159,91 +134,7 @@ class MainContractTests(OfflineTestCase):
             calls,
         )
 
-    def test_each_mms_target_restarts_from_official(self) -> None:
-        tree = _tree(
-            ("mms", "mms1", "fgm", "brst", "l2"),
-            ("mms", "mms2", "fgm", "brst", "l2"),
-        )
-        options, targets = validate_download_tree(tree)
-        calls: list[tuple[str, str]] = []
-
-        def fake_resolve(items, *_args, **kwargs):
-            source = kwargs["source"]
-            calls.append((items[0].user_path, source))
-            if items[0] is targets[0] and source == "official":
-                raise SourceGroupUnavailable(source, items[0].user_path, "temporary failure")
-            return [], kwargs["session"].stats
-
-        with mock.patch.object(main, "resolve_targets", side_effect=fake_resolve), contextlib.redirect_stdout(io.StringIO()):
-            code = main.run_targets(
-                targets, options, False, Path("test.log"), main.Console(), mock.Mock(spec=logging.Logger)
-            )
-        self.assertEqual(0, code)
-        self.assertEqual(
-            [
-                (targets[0].user_path, "official"),
-                (targets[0].user_path, "cdaweb"),
-                (targets[1].user_path, "official"),
-            ],
-            calls,
-        )
-
-    def test_each_month_restarts_from_official_and_uses_expanded_plan_total(self) -> None:
-        tree = _tree(("mms", "mms1", "fgm", "brst", "l2"))
-        tree["$time_range"] = ("2024-01-01", "2024-02-29")
-        options, targets = validate_download_tree(tree)
-        monthly_targets = main.expand_targets_by_month(targets)
-        calls: list[tuple[date, str]] = []
-
-        def fake_resolve(items, *_args, **kwargs):
-            target = items[0]
-            source = kwargs["source"]
-            calls.append((target.start_date, source))
-            if target.start_date == date(2024, 1, 1) and source == "official":
-                raise SourceGroupUnavailable(source, target.user_path, "temporary failure")
-            return [], kwargs["session"].stats
-
-        output = io.StringIO()
-        with mock.patch.object(
-            main, "resolve_targets", side_effect=fake_resolve
-        ), contextlib.redirect_stdout(output):
-            code = main.run_targets(
-                monthly_targets,
-                options,
-                False,
-                Path("test.log"),
-                main.Console(),
-                mock.Mock(spec=logging.Logger),
-            )
-
-        self.assertEqual(0, code)
-        self.assertEqual(
-            [
-                (date(2024, 1, 1), "official"),
-                (date(2024, 1, 1), "cdaweb"),
-                (date(2024, 2, 1), "official"),
-            ],
-            calls,
-        )
-        self.assertIn("[计划 1/2]", output.getvalue())
-        self.assertIn("[计划 2/2]", output.getvalue())
-
-    def test_mms_official_success_does_not_probe_fallbacks(self) -> None:
-        options, targets = validate_download_tree(_tree(("mms", "mms1", "fgm", "brst", "l2")))
-        calls: list[str] = []
-
-        def fake_resolve(_items, *_args, **kwargs):
-            calls.append(kwargs["source"])
-            return [], kwargs["session"].stats
-
-        with mock.patch.object(main, "resolve_targets", side_effect=fake_resolve), contextlib.redirect_stdout(io.StringIO()):
-            code = main.run_targets(
-                targets, options, False, Path("test.log"), main.Console(), mock.Mock(spec=logging.Logger)
-            )
-        self.assertEqual(0, code)
-        self.assertEqual(["official"], calls)
-
-    def test_non_mms_targets_do_not_use_mms_official_adapter(self) -> None:
+    def test_non_official_mission_targets_skip_official_source(self) -> None:
         options, targets = validate_download_tree(_tree(("ace", "mag")))
         self.assertEqual(("cdaweb", "spdf"), main.target_source_priority(targets[0], options))
 
@@ -255,7 +146,7 @@ class MainContractTests(OfflineTestCase):
             sources_seen.append(kwargs["source"])
             return [mock.Mock(source=kwargs["source"])], kwargs["session"].stats
 
-        plan = PlanSummary(1, 0, 0, 0, 1, 0, 0, 1)
+        plan = PlanSummary(1, 0, 0, 0, 1, 1)
         with mock.patch.object(main, "resolve_targets", side_effect=fake_resolve), mock.patch.object(
             main, "build_tasks", return_value=([mock.Mock()], plan)
         ), mock.patch.object(

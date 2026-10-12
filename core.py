@@ -14,7 +14,6 @@ MAX_CONCURRENT_LIMIT = 5
 USER_AGENT = "download-data-science-downloader/2.0 (public science data; polite limited concurrency)"
 ALLOWED_FILE_SUFFIXES = (".cdf", ".cdf.gz", ".cef", ".cef.gz", ".tgz")
 VERSION_RE = re.compile(r"(?P<prefix>[_-])[vV](?P<version>\d+(?:[._]\d+)*)")
-DATE_RE = re.compile(r"(?<!\d)(20\d{2}|19\d{2})([01]\d)([0-3]\d)(?!\d)")
 MMS_FILE_DATE_RE = re.compile(
     r"_(?P<timestamp>(?:19|20)\d{6}(?:\d{6})?)_[vV](?=\d)"
 )
@@ -66,14 +65,7 @@ class Options:
     overwrite_lower_version: bool
     progress: bool
     cache_remote_listing: bool
-    lasp_min_request_interval_seconds: float
     nmdb_min_request_interval_seconds: float
-    lasp_batch_enabled: bool
-    lasp_batch_target_mib: int
-    lasp_batch_max_mib: int
-    lasp_batch_max_files: int
-    max_concurrent_was_limited: bool = False
-    configured_max_concurrent: int = 0
 
 
 @dataclass(frozen=True)
@@ -93,32 +85,29 @@ class DirectoryEntry:
     url: str
     is_dir: bool
     size: int | None = None
+    approx_size: int | None = None
 
 
 @dataclass(frozen=True)
 class RemoteFile:
     source: str
     mission: str
-    spacecraft: str | None
     user_path: str
-    resolved_remote_dir: str
     remote_url: str
     local_rel_path: Path
     file_name: str
     year: str | None
     month: str | None
-    version_text: str | None
     version: tuple[int, ...] | None
     size: int | None
     logical_key: tuple[str, ...]
+    approx_size: int | None = None
 
 
 @dataclass(frozen=True)
 class LocalFile:
     path: Path
-    rel_path: Path
     file_name: str
-    version_text: str | None
     version: tuple[int, ...] | None
     size: int
     logical_key: tuple[str, ...]
@@ -128,38 +117,25 @@ class LocalFile:
 class DownloadTask:
     source: str
     mission: str
-    spacecraft: str | None
     user_path: str
-    resolved_remote_dir: str
     remote_url: str
     local_path: Path
     temp_path: Path
     file_name: str
     year: str | None
     month: str | None
-    version_text: str | None
     version: tuple[int, ...] | None
     size: int | None
     logical_key: tuple[str, ...]
     action: str
     skip_reason: str = ""
-    local_versions: tuple[LocalFile, ...] = ()
     replace_candidates: tuple[LocalFile, ...] = ()
 
 
 @dataclass
 class ResolveStats:
-    remote_dirs: int = 0
-    remote_files: int = 0
-    remote_lower_versions_skipped: int = 0
-    source_unavailable: int = 0
-    skipped_date_targets: int = 0
     skipped_time_files: int = 0
     skipped_undated_files: int = 0
-    warnings: list[str] = field(default_factory=list)
-
-    def add_warning(self, message: str) -> None:
-        self.warnings.append(message)
 
 
 @dataclass(frozen=True)
@@ -169,8 +145,6 @@ class PlanSummary:
     skipped_newer_exists: int
     skipped_lower_version_policy: int
     need_download: int
-    need_update: int
-    unknown_version_warnings: int
     total_download_bytes: int | None
 
 
@@ -378,23 +352,6 @@ def compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
     return 0
 
 
-def infer_year_month(
-    filename: str,
-    rel_parts: Iterable[str],
-    fallback_year: str | None,
-    fallback_month: str | None,
-) -> tuple[str | None, str | None]:
-    match = DATE_RE.search(filename)
-    if match:
-        return match.group(1), match.group(2)
-    rel = tuple(rel_parts)
-    for index, part in enumerate(rel):
-        if is_year_key(part):
-            month = rel[index + 1] if index + 1 < len(rel) and is_month_key(rel[index + 1]) else None
-            return part, month
-    return fallback_year, fallback_month
-
-
 def target_date_bounds(target: UserTarget) -> tuple[date | None, date | None]:
     start, end = target.start_date, target.end_date
     if target.year is None:
@@ -412,6 +369,14 @@ def target_date_bounds(target: UserTarget) -> tuple[date | None, date | None]:
 def parse_size_text(value: str) -> int | None:
     text = value.strip()
     return int(text) if re.fullmatch(r"\d+", text) else None
+
+
+def parse_approx_size_text(value: str) -> int | None:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", value.strip(), re.IGNORECASE)
+    if match is None:
+        return None
+    power = {"": 0, "K": 1, "M": 2, "G": 3, "T": 4}[match.group(2).upper()]
+    return int(float(match.group(1)) * 1024 ** power)
 
 
 def _require_bool(raw: dict, field: str) -> bool:
@@ -444,8 +409,7 @@ def validate_options(raw: dict) -> Options:
     required = {
         "download_dir", "source_priority", "max_concurrent", "max_retries", "timeout_seconds",
         "confirm_before_download", "resume", "overwrite_lower_version", "progress", "cache_remote_listing",
-        "lasp_min_request_interval_seconds", "lasp_batch_enabled", "lasp_batch_target_mib",
-        "lasp_batch_max_mib", "lasp_batch_max_files", "nmdb_min_request_interval_seconds",
+        "nmdb_min_request_interval_seconds",
     }
     missing = sorted(required - set(raw))
     unknown = sorted(set(raw) - required)
@@ -472,14 +436,6 @@ def validate_options(raw: dict) -> Options:
 
     configured = _require_positive_int(raw, "max_concurrent")
     max_concurrent = min(configured, MAX_CONCURRENT_LIMIT)
-    lasp_batch_target_mib = _require_positive_int(raw, "lasp_batch_target_mib")
-    lasp_batch_max_mib = _require_positive_int(raw, "lasp_batch_max_mib")
-    lasp_batch_max_files = _require_positive_int(raw, "lasp_batch_max_files")
-    if lasp_batch_max_mib < lasp_batch_target_mib:
-        raise ConfigError("DOWNLOAD_OPTIONS['lasp_batch_max_mib'] 必须 >= lasp_batch_target_mib。")
-    if lasp_batch_max_files < 2:
-        raise ConfigError("DOWNLOAD_OPTIONS['lasp_batch_max_files'] 必须是 >= 2 的整数。")
-
     return Options(
         download_dir=Path(raw_dir).expanduser(),
         source_priority=source_priority,
@@ -491,18 +447,9 @@ def validate_options(raw: dict) -> Options:
         overwrite_lower_version=_require_bool(raw, "overwrite_lower_version"),
         progress=_require_bool(raw, "progress"),
         cache_remote_listing=_require_bool(raw, "cache_remote_listing"),
-        lasp_min_request_interval_seconds=_require_nonnegative_number(
-            raw, "lasp_min_request_interval_seconds"
-        ),
         nmdb_min_request_interval_seconds=_require_nonnegative_number(
             raw, "nmdb_min_request_interval_seconds"
         ),
-        lasp_batch_enabled=_require_bool(raw, "lasp_batch_enabled"),
-        lasp_batch_target_mib=lasp_batch_target_mib,
-        lasp_batch_max_mib=lasp_batch_max_mib,
-        lasp_batch_max_files=lasp_batch_max_files,
-        max_concurrent_was_limited=configured > MAX_CONCURRENT_LIMIT,
-        configured_max_concurrent=configured,
     )
 
 
@@ -552,12 +499,7 @@ DEFAULT_TREE_OPTIONS = {
     "source_priority": ["official", "cdaweb", "spdf"],
     "max_concurrent": 5,
     "max_retries": 5,
-    "lasp_min_request_interval_seconds": 5,
     "nmdb_min_request_interval_seconds": 3,
-    "lasp_batch_enabled": True,
-    "lasp_batch_target_mib": 300,
-    "lasp_batch_max_mib": 500,
-    "lasp_batch_max_files": 12,
     "timeout_seconds": 60,
     "confirm_before_download": True,
     "resume": True,
@@ -578,12 +520,7 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         "$time_range",
         "$file_glob",
         "$source_priority",
-        "$lasp_min_request_interval_seconds",
         "$nmdb_min_request_interval_seconds",
-        "$lasp_batch_enabled",
-        "$lasp_batch_target_mib",
-        "$lasp_batch_max_mib",
-        "$lasp_batch_max_files",
     }
     unknown_controls: list[str] = []
 
@@ -595,19 +532,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     options_raw["download_dir"] = raw_dir
     if "$source_priority" in raw:
         options_raw["source_priority"] = raw["$source_priority"]
-    if "$lasp_min_request_interval_seconds" in raw:
-        options_raw["lasp_min_request_interval_seconds"] = raw["$lasp_min_request_interval_seconds"]
     if "$nmdb_min_request_interval_seconds" in raw:
         options_raw["nmdb_min_request_interval_seconds"] = raw["$nmdb_min_request_interval_seconds"]
-    for field in (
-        "lasp_batch_enabled",
-        "lasp_batch_target_mib",
-        "lasp_batch_max_mib",
-        "lasp_batch_max_files",
-    ):
-        control = f"${field}"
-        if control in raw:
-            options_raw[field] = raw[control]
     options = validate_options(options_raw)
 
     root_range = (
@@ -647,17 +573,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$download_dir 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$source_priority" and parts:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
-                if key == "$lasp_min_request_interval_seconds" and parts:
-                    raise ConfigError("$lasp_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$nmdb_min_request_interval_seconds" and parts:
                     raise ConfigError("$nmdb_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
-                if key in {
-                    "$lasp_batch_enabled",
-                    "$lasp_batch_target_mib",
-                    "$lasp_batch_max_mib",
-                    "$lasp_batch_max_files",
-                } and parts:
-                    raise ConfigError(f"{key} 只能写在 DOWNLOAD_TREE 根节点。")
                 continue
             clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
             children.append((clean, child))

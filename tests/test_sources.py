@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import logging
-import json
 import tempfile
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -30,9 +29,7 @@ from sources import (
     ResolverSession,
     SourceUnavailable,
     resolve_targets,
-    select_latest_remote,
 )
-from lasp_limiter import LaspCooldown, LaspRequestLimiter
 
 from tests.support import LocalHTTPServer, OfflineTestCase, send_response
 
@@ -51,7 +48,6 @@ def _make_options(download_dir: Path, *, cache: bool = True):
             "overwrite_lower_version": True,
             "progress": False,
             "cache_remote_listing": cache,
-            "lasp_min_request_interval_seconds": 0,
         }
     )
     return validate_options(raw)
@@ -156,7 +152,7 @@ class SourceFallbackTests(OfflineTestCase):
             cdaweb = _Adapter(error=DateTargetUnavailable("no files in requested month"))
             official = _Adapter([self.make_remote()])
 
-            (resolved, stats), requested = self.resolve_with(
+            (resolved, _stats), requested = self.resolve_with(
                 {"cdaweb": cdaweb, "official": official},
                 self.make_options(Path(temp_dir)),
                 "cdaweb",
@@ -165,7 +161,6 @@ class SourceFallbackTests(OfflineTestCase):
             self.assertEqual([], resolved)
             self.assertEqual(["cdaweb"], requested)
             self.assertEqual(0, official.calls)
-            self.assertEqual(1, stats.skipped_date_targets)
 
     def test_path_resolution_error_does_not_fall_back(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -237,271 +232,6 @@ class SourceFallbackTests(OfflineTestCase):
                     self.fail("year lookup read error should propagate")
 
 
-class MmsOfficialApiTests(OfflineTestCase):
-    def make_adapter(self, root: Path):
-        return sources.MmsOfficialSourceAdapter(
-            _make_options(root),
-            ResolveStats(),
-            mock.Mock(spec=logging.Logger),
-            LaspRequestLimiter(0),
-        )
-
-    @staticmethod
-    def make_target(
-        spacecraft: str,
-        instrument: str,
-        descriptor: str | None = None,
-    ) -> UserTarget:
-        parts = ("mms", spacecraft, instrument, "brst", "l2")
-        if descriptor is not None:
-            parts = (*parts, descriptor)
-        return UserTarget(
-            parts=parts,
-            user_path="/".join(parts),
-            year=None,
-            month=None,
-            start_date=date(2020, 8, 1),
-            end_date=date(2020, 8, 31),
-        )
-
-    def query(self, adapter, target) -> dict[str, list[str]]:
-        return parse_qs(urlparse(adapter.query_url(adapter.file_names_api, target)).query)
-
-    def test_edp_query_uses_exact_product_and_exclusive_api_end_date(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            query = self.query(adapter, self.make_target("mms1", "edp", "dce"))
-        self.assertEqual(
-            {
-                "sc_id": ["mms1"],
-                "instrument_id": ["edp"],
-                "data_rate_mode": ["brst"],
-                "data_level": ["l2"],
-                "descriptor": ["dce"],
-                "start_date": ["2020-08-01"],
-                "end_date": ["2020-09-01"],
-            },
-            query,
-        )
-
-    def test_fgm_query_does_not_invent_a_descriptor(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            query = self.query(adapter, self.make_target("mms1", "fgm"))
-        self.assertNotIn("descriptor", query)
-        self.assertEqual(["fgm"], query["instrument_id"])
-
-    def test_fpi_des_and_dis_descriptors_are_preserved(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            cases = (("mms2", "des-moms"), ("mms3", "dis-moms"))
-            for spacecraft, descriptor in cases:
-                with self.subTest(spacecraft=spacecraft, descriptor=descriptor):
-                    query = self.query(adapter, self.make_target(spacecraft, "fpi", descriptor))
-                    self.assertEqual([spacecraft], query["sc_id"])
-                    self.assertEqual([descriptor], query["descriptor"])
-
-    def test_explicit_day_path_is_converted_to_one_day_query(self) -> None:
-        parts = ("mms", "mms1", "edp", "brst", "l2", "dce", "2020", "08", "01")
-        target = UserTarget(parts, "/".join(parts), None, None)
-        with tempfile.TemporaryDirectory() as temp_dir:
-            query = self.query(self.make_adapter(Path(temp_dir)), target)
-        self.assertEqual(["2020-08-01"], query["start_date"])
-        self.assertEqual(["2020-08-02"], query["end_date"])
-        self.assertEqual(["dce"], query["descriptor"])
-
-    def test_explicit_file_path_adds_file_constraint(self) -> None:
-        file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
-        parts = ("mms", "mms1", "edp", "brst", "l2", "dce", "2020", "08", "01", file_name)
-        target = UserTarget(parts, "/".join(parts), None, None)
-        with tempfile.TemporaryDirectory() as temp_dir:
-            query = self.query(self.make_adapter(Path(temp_dir)), target)
-        self.assertEqual([file_name], query["file"])
-        self.assertEqual(["2020-08-01"], query["start_date"])
-        self.assertEqual(["2020-08-02"], query["end_date"])
-
-    def test_api_results_become_direct_public_data_remote_files(self) -> None:
-        file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
-        api_path = f"mms/data/mms1/edp/brst/l2/dce/2020/08/01/{file_name}"
-        info = json.dumps({
-            "files": [{"file_name": file_name, "file_size": 44927892}],
-            "files_were_truncated": False,
-        })
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_path, info]):
-                files = adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
-
-        self.assertEqual(1, len(files))
-        item = files[0]
-        self.assertEqual("official", item.source)
-        self.assertEqual("mms", item.mission)
-        self.assertEqual("mms1", item.spacecraft)
-        self.assertEqual("2020", item.year)
-        self.assertEqual("08", item.month)
-        self.assertEqual("3.0.1", item.version_text)
-        self.assertEqual((3, 0, 1), item.version)
-        self.assertEqual(44927892, item.size)
-        self.assertEqual(Path("mms/mms1/edp/brst/l2/dce/2020/08") / file_name, item.local_rel_path)
-        self.assertEqual(
-            f"https://lasp.colorado.edu/mms/sdc/public/data/mms1/edp/brst/l2/dce/2020/08/01/{file_name}",
-            item.remote_url,
-        )
-
-    def test_latest_version_selection_is_unchanged_for_api_results(self) -> None:
-        base = "mms1_fpi_brst_l2_des-moms_20200801075533"
-        names = [f"{base}_v3.0.0.cdf", f"{base}_v3.0.1.cdf"]
-        api_paths = ",".join(f"mms/data/mms1/fpi/brst/l2/des-moms/2020/08/01/{name}" for name in names)
-        info = json.dumps({"files": [{"file_name": name, "file_size": 10} for name in names]})
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_paths, info]):
-                files = adapter.resolve_target(self.make_target("mms1", "fpi", "des-moms"))
-            selected = select_latest_remote(files, adapter.stats)
-
-        self.assertEqual([names[1]], [item.file_name for item in selected])
-        self.assertEqual(1, adapter.stats.remote_lower_versions_skipped)
-
-    def test_truncated_result_is_rejected_with_target_and_date_range(self) -> None:
-        file_name = "mms1_edp_brst_l2_dce_20200801075533_v3.0.1.cdf"
-        info = json.dumps({
-            "files": [{
-                "file_name": file_name,
-                "file_size": 44927892,
-                "timetag": "2020-08-01T07:55:33",
-                "modified_date": "2021-01-12T08:38:12",
-            }],
-            "files_were_truncated": True,
-        })
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[file_name, info]):
-                with self.assertRaises(ResolveError) as caught:
-                    adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
-
-        message = str(caught.exception)
-        self.assertIn("mms/mms1/edp/brst/l2/dce", message)
-        self.assertIn("2020-08-01 -> 2020-08-31", message)
-        self.assertIn("结果被截断", message)
-        self.assertIn("不能生成完整的下载计划", message)
-
-    def test_file_names_and_file_info_mismatch_is_rejected(self) -> None:
-        name_from_paths = "mms1_fgm_brst_l2_20200801075533_v5.253.0.cdf"
-        name_from_info = "mms1_fgm_brst_l2_20200801080023_v5.253.0.cdf"
-        api_path = f"mms/data/mms1/fgm/brst/l2/2020/08/01/{name_from_paths}"
-        info = json.dumps({"files": [{"file_name": name_from_info, "file_size": 10}]})
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_path, info]):
-                with self.assertRaises(SourceUnavailable):
-                    adapter.resolve_target(self.make_target("mms1", "fgm"))
-
-    def test_time_range_is_sent_to_api_before_any_directory_discovery(self) -> None:
-        requested: list[str] = []
-
-        def api_response(url: str) -> str:
-            requested.append(url)
-            return "" if "file_names" in url else json.dumps({"files": []})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(adapter, "_fetch_api_text", side_effect=api_response), mock.patch.object(
-                adapter, "list_entries", side_effect=AssertionError("MMS API discovery must not browse HTML directories")
-            ):
-                with self.assertRaises(DateTargetUnavailable):
-                    adapter.resolve_target(self.make_target("mms1", "edp", "dce"))
-
-        self.assertEqual(2, len(requested))
-        for url in requested:
-            query = parse_qs(urlparse(url).query)
-            self.assertEqual(["2020-08-01"], query["start_date"])
-            self.assertEqual(["2020-09-01"], query["end_date"])
-            self.assertNotIn("2019", url)
-            self.assertNotIn("2021", url)
-
-    def test_file_names_html_content_type_is_validated_by_path_structure(self) -> None:
-        file_name = "mms1_fgm_brst_l2_20200801075533_v5.253.0.cdf"
-        body = f"mms/data/mms1/fgm/brst/l2/2020/08/01/{file_name}".encode()
-
-        def callback(handler):
-            send_response(handler, 200, body, content_type="text/html; charset=utf-8")
-
-        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
-            adapter = self.make_adapter(Path(temp_dir))
-            self.assertEqual(body.decode(), adapter._fetch_api_text(server.url))
-
-    def test_identical_successful_api_query_is_cached(self) -> None:
-        response = mock.MagicMock()
-        response.__enter__.return_value = response
-        response.headers = {"Content-Type": "text/plain"}
-        response.read.return_value = b"file.cdf"
-        with tempfile.TemporaryDirectory() as temp_dir:
-            adapter = self.make_adapter(Path(temp_dir))
-            with mock.patch.object(sources.urllib.request, "urlopen", return_value=response) as urlopen:
-                first = adapter._fetch_api_text(adapter.file_names_api)
-                second = adapter._fetch_api_text(adapter.file_names_api)
-        self.assertEqual("file.cdf", first)
-        self.assertEqual(first, second)
-        urlopen.assert_called_once()
-
-    def test_discovery_429_uses_global_limiter_before_retrying_same_source(self) -> None:
-        limiter = mock.Mock(spec=LaspRequestLimiter)
-        limiter.record_429.return_value = LaspCooldown(
-            120.0,
-            "120",
-            True,
-            datetime(2026, 9, 2, 13, 2, tzinfo=timezone.utc),
-            1,
-        )
-        response = mock.MagicMock()
-        response.__enter__.return_value = response
-        response.headers = {"Content-Type": "text/plain"}
-        response.read.return_value = b"file.cdf"
-        error = sources.urllib.error.HTTPError(
-            "https://lasp.colorado.edu/test",
-            429,
-            "Too Many Requests",
-            {"Retry-After": "120"},
-            None,
-        )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            raw = dict(DEFAULT_TREE_OPTIONS)
-            raw.update(
-                {
-                    "download_dir": temp_dir,
-                    "source_priority": ["official"],
-                    "max_concurrent": 1,
-                    "max_retries": 2,
-                    "timeout_seconds": 1,
-                    "confirm_before_download": False,
-                    "resume": True,
-                    "overwrite_lower_version": True,
-                    "progress": False,
-                    "cache_remote_listing": True,
-                    "lasp_min_request_interval_seconds": 0,
-                }
-            )
-            adapter = sources.MmsOfficialSourceAdapter(
-                validate_options(raw),
-                ResolveStats(),
-                mock.Mock(spec=logging.Logger),
-                limiter,
-            )
-            with mock.patch.object(
-                sources.urllib.request,
-                "urlopen",
-                side_effect=[error, response],
-            ), mock.patch.object(sources.time, "sleep") as sleep:
-                text = adapter._fetch_api_text(adapter.file_info_api)
-
-        self.assertEqual("file.cdf", text)
-        limiter.record_429.assert_called_once_with("120")
-        self.assertEqual(2, limiter.acquire.call_count)
-        self.assertEqual(2, limiter.release.call_count)
-        sleep.assert_not_called()
-
-
 class MmsUnifiedLayoutTests(OfflineTestCase):
     @staticmethod
     def make_target(product_parts: tuple[str, ...], day: date) -> UserTarget:
@@ -509,68 +239,56 @@ class MmsUnifiedLayoutTests(OfflineTestCase):
         return UserTarget(parts, "/".join(parts), None, None, day, day)
 
     @staticmethod
-    def official_file(root: Path, target: UserTarget, api_path: str, file_name: str):
-        adapter = sources.MmsOfficialSourceAdapter(
-            _make_options(root),
-            ResolveStats(),
-            mock.Mock(spec=logging.Logger),
-            LaspRequestLimiter(0),
-        )
-        info = json.dumps({"files": [{"file_name": file_name, "file_size": 10}]})
-        with mock.patch.object(adapter, "_fetch_api_text", side_effect=[api_path, info]):
-            return adapter.resolve_target(target)[0]
-
-    @staticmethod
     def archive_file(
         root: Path,
         target: UserTarget,
         rel_parts: tuple[str, ...],
         file_name: str,
+        adapter_class=sources.CdawebSourceAdapter,
     ):
-        adapter = sources.CdawebSourceAdapter(
+        adapter = adapter_class(
             _make_options(root), ResolveStats(), mock.Mock(spec=logging.Logger)
         )
         entry = DirectoryEntry(file_name, f"https://example.invalid/{file_name}", False, 10)
         interval = sources._file_interval(file_name, rel_parts)
         return adapter._remote_file(entry, rel_parts, target, explicit=False, interval=interval)
 
-    def test_brst_official_and_cdaweb_share_path_and_logical_key(self) -> None:
+    def test_brst_cdaweb_path_and_logical_key(self) -> None:
         file_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
         product = ("mms4", "edp", "brst", "l2", "dce")
         target = self.make_target(product, date(2019, 1, 31))
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            official = self.official_file(
-                root,
-                target,
-                f"mms/data/{'/'.join(product)}/2019/01/31/{file_name}",
-                file_name,
-            )
             cdaweb = self.archive_file(root, target, ("mms", *product, "2019", "01"), file_name)
+            spdf = self.archive_file(
+                root, target, ("mms", *product, "2019", "01", "31"), file_name,
+                adapter_class=sources.SpdfSourceAdapter,
+            )
 
         expected = Path("mms", *product, "2019", "01", file_name)
         expected_key = (*expected.parts[:-1], "mms4_edp_brst_l2_dce_20190131235953")
-        self.assertEqual(expected, official.local_rel_path)
-        self.assertEqual(official.local_rel_path, cdaweb.local_rel_path)
-        self.assertEqual(expected_key, official.logical_key)
-        self.assertEqual(official.logical_key, cdaweb.logical_key)
+        self.assertEqual(expected, cdaweb.local_rel_path)
+        self.assertEqual(expected_key, cdaweb.logical_key)
+        self.assertEqual(cdaweb.local_rel_path, spdf.local_rel_path)
+        self.assertEqual(cdaweb.logical_key, spdf.logical_key)
 
-    def test_srvy_eight_digit_date_is_identical_across_sources(self) -> None:
+    def test_srvy_cdaweb_eight_digit_date_path_and_logical_key(self) -> None:
         file_name = "mms4_fgm_srvy_l2_20190131_v5.0.0.cdf"
         product = ("mms4", "fgm", "srvy", "l2")
         target = self.make_target(product, date(2019, 1, 31))
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            official = self.official_file(
-                root,
-                target,
-                f"mms/data/{'/'.join(product)}/2019/01/{file_name}",
-                file_name,
-            )
             cdaweb = self.archive_file(root, target, ("mms", *product, "2019", "01"), file_name)
+            spdf = self.archive_file(
+                root, target, ("mms", *product, "2019", "01"), file_name,
+                adapter_class=sources.SpdfSourceAdapter,
+            )
 
-        self.assertEqual(official.local_rel_path, cdaweb.local_rel_path)
-        self.assertEqual(official.logical_key, cdaweb.logical_key)
+        expected = Path("mms", *product, "2019", "01", file_name)
+        self.assertEqual(expected, cdaweb.local_rel_path)
+        self.assertEqual((*expected.parts[:-1], "mms4_fgm_srvy_l2_20190131"), cdaweb.logical_key)
+        self.assertEqual(cdaweb.local_rel_path, spdf.local_rel_path)
+        self.assertEqual(cdaweb.logical_key, spdf.logical_key)
 
     def test_cross_month_file_uses_month_from_start_timestamp(self) -> None:
         file_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
@@ -602,7 +320,7 @@ class MmsUnifiedLayoutTests(OfflineTestCase):
         self.assertEqual(lower.local_rel_path, upper.local_rel_path)
         self.assertEqual(lower.logical_key, upper.logical_key)
 
-    def test_cdaweb_lower_version_is_skipped_when_official_higher_version_exists(self) -> None:
+    def test_cdaweb_lower_version_is_skipped_when_local_higher_version_exists(self) -> None:
         lower_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.2.cdf"
         higher_name = "mms4_edp_brst_l2_dce_20190131235953_v3.0.3.cdf"
         product = ("mms4", "edp", "brst", "l2", "dce")
@@ -611,13 +329,10 @@ class MmsUnifiedLayoutTests(OfflineTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            official = self.official_file(
-                root,
-                target,
-                f"mms/data/{'/'.join(product)}/2019/01/31/{higher_name}",
-                higher_name,
+            higher = self.archive_file(
+                root, target, ("mms", *product, "2019", "01"), higher_name
             )
-            local_path = root / official.local_rel_path
+            local_path = root / higher.local_rel_path
             local_path.parent.mkdir(parents=True)
             local_path.write_bytes(cdf_payload)
             cdaweb = self.archive_file(
@@ -626,7 +341,6 @@ class MmsUnifiedLayoutTests(OfflineTestCase):
 
             tasks, plan = build_tasks([cdaweb], _make_options(root))
 
-        self.assertEqual("3.0.2", cdaweb.version_text)
         self.assertEqual((3, 0, 2), cdaweb.version)
         self.assertEqual(1, len(tasks))
         self.assertEqual("skip", tasks[0].action)
@@ -955,11 +669,9 @@ class NmdbSourceAdapterTests(OfflineTestCase):
         )
         self.assertEqual("official", files[1].source)
         self.assertEqual("nmdb", files[1].mission)
-        self.assertIsNone(files[1].spacecraft)
         self.assertIsNone(files[1].month)
         self.assertIsNone(files[1].size)
         self.assertIsNone(files[1].version)
-        self.assertIsNone(files[1].version_text)
 
     def test_html_response_is_retried_and_not_committed(self) -> None:
         requests = 0

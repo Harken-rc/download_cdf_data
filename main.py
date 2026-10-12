@@ -11,7 +11,6 @@ from pathlib import Path
 from core import (
     ConfigError,
     DownloadRunSummary,
-    DownloadTask,
     Options,
     PlanSummary,
     ResolveError,
@@ -28,10 +27,8 @@ from downloads import (
     NmdbRequestLimiter,
     build_tasks,
     execute_downloads,
-    plan_lasp_batches,
 )
-from lasp_limiter import LASP_MAX_CONCURRENT_REQUESTS
-from sources import ResolverSession, resolve_targets
+from sources import ResolverSession, resolve_targets, source_label
 
 
 class Console:
@@ -60,19 +57,9 @@ def setup_logger() -> tuple[logging.Logger, Path]:
     return logger, log_path
 
 
-def source_label(source: str, mission: str | None = None) -> str:
-    if source == "official" and mission == "mms":
-        return "MMS SDC (LASP)"
-    if source == "official" and mission == "cluster":
-        return "ESA CSA"
-    if source == "official" and mission == "nmdb":
-        return "NMDB"
-    return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
-
-
 def target_source_priority(target: UserTarget, options: Options) -> tuple[str, ...]:
     mission = target.parts[0].lower()
-    if mission in {"mms", "cluster", "nmdb"}:
+    if mission in {"cluster", "nmdb"}:
         return options.source_priority
     return tuple(source for source in options.source_priority if source != "official")
 
@@ -84,19 +71,10 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     mission = next(iter(missions)) if len(missions) == 1 else None
     console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
-    console.print(f"  MMS LASP individual 最大活动传输: {LASP_MAX_CONCURRENT_REQUESTS}")
-    console.print(f"  LASP 请求启动最小间隔: {options.lasp_min_request_interval_seconds:g}s")
     if "nmdb" in missions:
         console.print(
             f"  NMDB 请求启动最小间隔: {options.nmdb_min_request_interval_seconds:g}s，强制串行"
         )
-    if options.lasp_batch_enabled:
-        console.print(
-            f"  LASP MMS batch: 已启用，target {options.lasp_batch_target_mib} MiB，"
-            f"hard max {options.lasp_batch_max_mib} MiB，max files {options.lasp_batch_max_files}"
-        )
-    else:
-        console.print("  LASP MMS batch: 已禁用（使用 individual public/data）")
     ranges = list(dict.fromkeys((item.start_date, item.end_date) for item in targets))
     if len(ranges) == 1:
         start, end = ranges[0]
@@ -142,26 +120,6 @@ def print_target_plan(
     )
 
 
-def print_lasp_batch_plan(tasks: list[DownloadTask], options: Options, console: Console) -> None:
-    plan = plan_lasp_batches(tasks, options)
-    need_download = sum(task.action == "download" for task in tasks)
-    individual_downloads = sum(task.action == "download" for task in plan.individual)
-    console.print(
-        f"  MMS LASP batch {'enabled' if options.lasp_batch_enabled else 'disabled'}: "
-        f"need download {need_download} files，batch groups {len(plan.batches)}，"
-        f"batch files {plan.batch_file_count}，individual fallback/planned files {individual_downloads}"
-    )
-    console.print(
-        f"  batch limits: target {options.lasp_batch_target_mib} MiB，"
-        f"hard max {options.lasp_batch_max_mib} MiB，max files {options.lasp_batch_max_files}"
-    )
-    for index, batch in enumerate(plan.batches[:5], 1):
-        expected = sum(task.size or 0 for task in batch)
-        console.print(f"    batch {index}: {len(batch)} files，expected {human_bytes(expected)}")
-    if len(plan.batches) > 5:
-        console.print(f"    ... 其余 {len(plan.batches) - 5} 个 batch")
-
-
 def print_final_summary(
     overall: DownloadRunSummary,
     plan_totals: dict[str, int],
@@ -197,7 +155,7 @@ def run_targets(
     console: Console,
     logger: logging.Logger,
 ) -> int:
-    session = ResolverSession(options, logger, console)
+    session = ResolverSession(options, logger)
     nmdb_limiter = NmdbRequestLimiter(options.nmdb_min_request_interval_seconds)
     overall = DownloadRunSummary()
     plan_totals = {
@@ -213,7 +171,7 @@ def run_targets(
         target_sources = target_source_priority(target, options)
         if not target_sources:
             raise ResolveError(
-                f"{target.user_path} 没有适用的数据源；Official 只支持 MMS、Cluster 和 NMDB。"
+                f"{target.user_path} 没有适用的数据源；Official 只支持 Cluster 和 NMDB。"
             )
         active_source_index = 0
         source_errors: list[str] = []
@@ -222,8 +180,6 @@ def run_targets(
             source = target_sources[active_source_index]
             time_before = session.stats.skipped_time_files
             undated_before = session.stats.skipped_undated_files
-            date_targets_before = session.stats.skipped_date_targets
-            warnings_before = len(session.stats.warnings)
             try:
                 remote_files, _ = resolve_targets(
                     [target],
@@ -238,8 +194,6 @@ def run_targets(
             except SourceGroupUnavailable as exc:
                 session.stats.skipped_time_files = time_before
                 session.stats.skipped_undated_files = undated_before
-                session.stats.skipped_date_targets = date_targets_before
-                del session.stats.warnings[warnings_before:]
                 source_errors.append(str(exc))
                 active_source_index += 1
                 source_switches += 1
@@ -270,8 +224,6 @@ def run_targets(
                 skipped_undated,
                 console,
             )
-            if source == "official" and target.parts[0].lower() == "mms":
-                print_lasp_batch_plan(tasks, options, console)
             if should_download:
                 try:
                     options.download_dir.mkdir(parents=True, exist_ok=True)
@@ -281,7 +233,6 @@ def run_targets(
                         console,
                         logger,
                         label=target.user_path,
-                        lasp_limiter=session.lasp_limiter,
                         nmdb_limiter=nmdb_limiter,
                     )
                 except OSError as exc:
@@ -289,8 +240,6 @@ def run_targets(
                 except DownloadSourceUnavailable as exc:
                     session.stats.skipped_time_files = time_before
                     session.stats.skipped_undated_files = undated_before
-                    session.stats.skipped_date_targets = date_targets_before
-                    del session.stats.warnings[warnings_before:]
                     source_errors.append(str(exc))
                     active_source_index += 1
                     source_switches += 1

@@ -6,7 +6,6 @@ import csv
 import fnmatch
 import html
 import io
-import json
 import logging
 import random
 import re
@@ -36,6 +35,7 @@ from core import (
     logical_base_name,
     mms_local_rel_path,
     normalize_key,
+    parse_approx_size_text,
     parse_size_text,
     parse_version,
     split_target_date,
@@ -44,18 +44,17 @@ from core import (
     validate_path_segment,
     compare_versions,
 )
-from lasp_limiter import LASP_HOST, LaspRequestLimiter
 
 
 HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
-def parse_size_from_listing_line(line: str, href: str) -> int | None:
+def parse_size_from_listing_line(line: str, href: str, parser=parse_size_text) -> int | None:
     if href not in line:
         return None
     text = html.unescape(re.sub(r"<[^>]+>", " ", line))
     for token in reversed(text.split()):
-        parsed = parse_size_text(token)
+        parsed = parser(token)
         if parsed is not None:
             return parsed
     return None
@@ -121,15 +120,18 @@ class HttpDirectoryAdapter:
             return self._cache[url]
 
         text = self.fetch_text(url)
-        self.stats.remote_dirs += 1
         entries: list[DirectoryEntry] = []
         lines = text.splitlines()
         size_by_href: dict[str, int] = {}
+        approx_by_href: dict[str, int] = {}
         for line in lines:
             for line_href in HREF_RE.findall(line):
                 parsed = parse_size_from_listing_line(line, line_href)
                 if parsed is not None:
                     size_by_href[line_href] = parsed
+                approx = parse_size_from_listing_line(line, line_href, parse_approx_size_text)
+                if approx is not None:
+                    approx_by_href[line_href] = approx
         current_url = url if url.endswith("/") else url + "/"
         for raw_href in HREF_RE.findall(text):
             href = html.unescape(raw_href.strip())
@@ -145,7 +147,8 @@ class HttpDirectoryAdapter:
                 continue
             is_dir = href.endswith("/")
             size = None if is_dir else size_by_href.get(raw_href)
-            entries.append(DirectoryEntry(parsed_name, absolute.rstrip("/") + "/" if is_dir else absolute, is_dir, size))
+            approx_size = None if is_dir else approx_by_href.get(raw_href)
+            entries.append(DirectoryEntry(parsed_name, absolute.rstrip("/") + "/" if is_dir else absolute, is_dir, size, approx_size=approx_size))
 
         result = tuple(sorted({entry.url: entry for entry in entries}.values(), key=lambda item: (not item.is_dir, item.name.lower())))
         if self.options.cache_remote_listing:
@@ -368,28 +371,26 @@ class ArchiveTreeSourceAdapter(HttpDirectoryAdapter):
             local_rel_path = mms_local_rel_path(rel_parts, entry.name)
             year, month = local_rel_path.parts[-3:-1]
             logical_key = (*local_rel_path.parts[:-1], logical_base_name(entry.name))
-            version_text, version = parse_version(entry.name)
+            version = parse_version(entry.name)[1]
         else:
             year = f"{interval[0].year:04d}" if interval is not None else None
             month = f"{interval[0].month:02d}" if interval is not None else None
             local_rel_path = Path(*rel_parts) / entry.name
             logical_key = (*rel_parts, entry.name)
-            version_text, version = None, None
+            version = None
         return RemoteFile(
             source=self.source,
             mission=target.parts[0],
-            spacecraft=None,
             user_path=target.user_path,
-            resolved_remote_dir=entry.url.rsplit("/", 1)[0] + "/",
             remote_url=entry.url,
             local_rel_path=local_rel_path,
             file_name=entry.name,
             year=year,
             month=month,
-            version_text=version_text,
             version=version,
             size=entry.size,
             logical_key=logical_key,
+            approx_size=entry.approx_size,
         )
 
 
@@ -401,301 +402,6 @@ class CdawebSourceAdapter(ArchiveTreeSourceAdapter):
 class SpdfSourceAdapter(CdawebSourceAdapter):
     source = "spdf"
     root_url = "https://spdf.gsfc.nasa.gov/pub/data"
-
-
-class MmsOfficialSourceAdapter(HttpDirectoryAdapter):
-    source = "official"
-    root_url = "https://lasp.colorado.edu/mms/sdc/public/data"
-    file_names_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_names/science"
-    file_info_api = "https://lasp.colorado.edu/mms/sdc/public/files/api/v1/file_info/science"
-
-    def __init__(
-        self,
-        options: Options,
-        stats: ResolveStats,
-        logger: logging.Logger,
-        lasp_limiter: LaspRequestLimiter,
-        console=None,
-    ) -> None:
-        super().__init__(options, stats, logger)
-        self.lasp_limiter = lasp_limiter
-        self.console = console
-        self._api_cache: dict[str, str] = {}
-
-    def fetch_text(self, url: str) -> str:
-        """Keep any LASP HTML/API read on the same host-wide limiter."""
-
-        return self._fetch_api_text(url)
-
-    def _query_parts(self, target: UserTarget) -> tuple[dict[str, str], tuple[str, ...]]:
-        if not target.parts or target.parts[0].lower() != "mms":
-            raise SourceUnavailable("MMS SDC (LASP) 适配器只支持 mms。")
-
-        path_parts = target.parts[1:]
-        explicit_file = None
-        if path_parts and path_parts[-1].lower().endswith((".cdf", ".cdf.gz")):
-            explicit_file = path_parts[-1]
-            path_parts = path_parts[:-1]
-
-        explicit_day = None
-        if (
-            len(path_parts) >= 3
-            and re.fullmatch(r"\d{4}", path_parts[-3])
-            and re.fullmatch(r"0[1-9]|1[0-2]", path_parts[-2])
-            and re.fullmatch(r"0[1-9]|[12]\d|3[01]", path_parts[-1])
-        ):
-            try:
-                explicit_day = date(int(path_parts[-3]), int(path_parts[-2]), int(path_parts[-1]))
-            except ValueError as exc:
-                raise ResolveError(f"MMS SDC 路径包含无效日期: {target.user_path}") from exc
-            product_parts, year, month = path_parts[:-3], None, None
-        else:
-            product_parts, year, month = split_target_date(path_parts)
-        if len(product_parts) not in {4, 5}:
-            raise ResolveError(
-                "MMS SDC science 路径必须是 "
-                "mms/<spacecraft>/<instrument>/<mode>/<level>[/<descriptor>]"
-                "[/<YYYY>/<MM>[/<DD>]][/<file.cdf>]: "
-                f"{target.user_path}"
-            )
-        spacecraft, instrument, data_rate_mode, data_level, *descriptor = product_parts
-        if re.fullmatch(r"mms[1-4]", spacecraft.lower()) is None:
-            raise ResolveError(f"MMS SDC spacecraft 必须是 mms1-mms4: {target.user_path}")
-
-        start, end = target.start_date, target.end_date
-        if explicit_day is not None:
-            range_start = range_end = explicit_day
-        elif year is not None:
-            range_start = date(int(year), int(month), 1) if month is not None else date(int(year), 1, 1)
-            if month is None:
-                range_end = date(int(year), 12, 31)
-            else:
-                range_end = date(int(year), int(month), monthrange(int(year), int(month))[1])
-        else:
-            range_start = range_end = None
-        if range_start is not None and range_end is not None:
-            start = max(start, range_start) if start is not None else range_start
-            end = min(end, range_end) if end is not None else range_end
-        if (start is None) != (end is None):
-            raise ResolveError(f"MMS SDC 查询必须同时提供开始和结束日期: {target.user_path}")
-        if start is not None and end is not None and start > end:
-            raise DateTargetUnavailable(f"MMS SDC 路径日期与 $time_range 没有交集: {target.user_path}")
-
-        params = {
-            "sc_id": spacecraft.lower(),
-            "instrument_id": instrument.lower(),
-            "data_rate_mode": data_rate_mode.lower(),
-            "data_level": data_level.lower(),
-        }
-        if descriptor:
-            params["descriptor"] = descriptor[0].lower()
-        if explicit_file is not None:
-            params["file"] = explicit_file
-        if start is not None and end is not None:
-            params["start_date"] = start.isoformat()
-            params["end_date"] = (end + timedelta(days=1)).isoformat()
-        return params, product_parts
-
-    def query_url(self, endpoint: str, target: UserTarget) -> str:
-        params, _parts = self._query_parts(target)
-        return f"{endpoint}?{urllib.parse.urlencode(params)}"
-
-    def _fetch_api_text(self, url: str) -> str:
-        if self.options.cache_remote_listing and url in self._api_cache:
-            return self._api_cache[url]
-        for attempt in range(1, self.options.max_retries + 1):
-            self.lasp_limiter.acquire()
-            cooldown = None
-            try:
-                with urllib.request.urlopen(self.request(url), timeout=self.options.timeout_seconds) as response:
-                    content_type = response.headers.get("Content-Type", "").lower()
-                    if any(marker in content_type for marker in ("application/xml", "text/xml")):
-                        raise SourceUnavailable(
-                            f"MMS SDC API 返回错误文档 Content-Type={content_type}: {url}"
-                        )
-                    text = response.read().decode("utf-8", errors="strict")
-                self.lasp_limiter.record_success()
-                if self.options.cache_remote_listing:
-                    self._api_cache[url] = text
-                return text
-            except urllib.error.HTTPError as exc:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    if exc.code == 429:
-                        cooldown = self.lasp_limiter.record_429(retry_after)
-                    if exc.code in {408, 425, 429} or 500 <= exc.code < 600:
-                        error = SourceUnavailable(f"MMS SDC API 暂时不可用 HTTP {exc.code}: {url}")
-                    else:
-                        raise ResolveError(f"MMS SDC API 请求被拒绝 HTTP {exc.code}: {url}") from exc
-                finally:
-                    exc.close()
-            except SourceUnavailable as exc:
-                error = exc
-            except (UnicodeError, urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
-                error = SourceUnavailable(f"MMS SDC API 读取失败: {url}: {exc}")
-            finally:
-                self.lasp_limiter.release()
-
-            if cooldown is not None:
-                self.logger.warning(
-                    "LASP rate limited source=official host=%s HTTP=429 attempt=%s/%s "
-                    "Retry-After=%r global_cooldown=%.3fs next_allowed_request=%s url=%s",
-                    LASP_HOST,
-                    attempt,
-                    self.options.max_retries,
-                    cooldown.retry_after,
-                    cooldown.seconds,
-                    cooldown.next_allowed_utc.isoformat(),
-                    url,
-                )
-                if self.console is not None and self.options.progress:
-                    self.console.print(
-                        f"[{time.strftime('%H:%M:%S')}] LASP 返回 HTTP 429，全局暂停 "
-                        f"{cooldown.seconds:.0f}s（discovery {attempt}/{self.options.max_retries}）"
-                    )
-
-            self.logger.warning(
-                "MMS SDC API read failed attempt=%s/%s url=%s error=%s",
-                attempt,
-                self.options.max_retries,
-                url,
-                error,
-            )
-            if attempt >= self.options.max_retries:
-                raise error
-            if cooldown is None:
-                time.sleep(min(2 ** (attempt - 1), 10) + random.uniform(0.0, 0.5))
-        raise SourceUnavailable(f"MMS SDC API 超过最大尝试次数: {url}")
-
-    @staticmethod
-    def _archive_parts(
-        api_path: str,
-        target: UserTarget,
-        product_parts: tuple[str, ...],
-        record: dict,
-    ) -> tuple[str, ...]:
-        parts = tuple(urllib.parse.unquote(part) for part in api_path.strip().strip("/").split("/") if part)
-        if parts[:2] == ("mms", "data"):
-            parts = parts[2:]
-        elif parts[:1] == ("data",):
-            parts = parts[1:]
-        elif len(parts) == 1:
-            timetag = record.get("timetag")
-            match = re.match(r"(\d{4})-(\d{2})-(\d{2})", timetag) if isinstance(timetag, str) else None
-            if match is None:
-                interval = _file_interval(parts[0], ())
-                if interval is None:
-                    raise SourceUnavailable(
-                        f"MMS SDC 裸文件名缺少可用于构造 public/data 路径的日期: {api_path!r}"
-                    )
-                file_day = interval[0]
-            else:
-                try:
-                    file_day = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-                except ValueError as exc:
-                    raise SourceUnavailable(f"MMS SDC file_info 返回了无效 timetag: {timetag!r}") from exc
-            date_parts = (f"{file_day.year:04d}", f"{file_day.month:02d}")
-            if product_parts[2].lower() == "brst":
-                date_parts = (*date_parts, f"{file_day.day:02d}")
-            parts = (*tuple(part.lower() for part in product_parts), *date_parts, parts[0])
-        if len(parts) < 2 or re.fullmatch(r"mms[1-4]", parts[0].lower()) is None:
-            raise SourceUnavailable(f"MMS SDC file_names 返回了无法映射的路径: {api_path!r}")
-        for part in parts:
-            try:
-                validate_path_segment(part, "MMS SDC API 路径项")
-            except ConfigError as exc:
-                raise SourceUnavailable(f"MMS SDC file_names 返回了不安全路径: {api_path!r}") from exc
-        if parts[0].lower() != target.parts[1].lower():
-            raise SourceUnavailable(f"MMS SDC file_names 返回了错误 spacecraft 路径: {api_path!r}")
-        return parts
-
-    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
-        params, product_parts = self._query_parts(target)
-        query = urllib.parse.urlencode(params)
-        names_text = self._fetch_api_text(f"{self.file_names_api}?{query}")
-        info_text = self._fetch_api_text(f"{self.file_info_api}?{query}")
-        try:
-            payload = json.loads(info_text)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise SourceUnavailable("MMS SDC file_info 返回了无效 JSON。") from exc
-        records = payload.get("files") if isinstance(payload, dict) else None
-        if not isinstance(records, list):
-            raise SourceUnavailable("MMS SDC file_info JSON 缺少 files 列表。")
-
-        record_by_name: dict[str, dict] = {}
-        for record in records:
-            if not isinstance(record, dict) or not isinstance(record.get("file_name"), str):
-                raise SourceUnavailable("MMS SDC file_info 返回了无效文件记录。")
-            file_name = record["file_name"]
-            if file_name in record_by_name:
-                raise SourceUnavailable(f"MMS SDC file_info 返回了重复文件名: {file_name}")
-            record_by_name[file_name] = record
-
-        api_paths = [item.strip() for item in names_text.split(",") if item.strip()]
-        names_from_paths = [urllib.parse.unquote(item.rstrip("/").rsplit("/", 1)[-1]) for item in api_paths]
-        if len(names_from_paths) != len(set(names_from_paths)):
-            raise SourceUnavailable("MMS SDC file_names 返回了重复文件名。")
-        if set(names_from_paths) != set(record_by_name):
-            raise SourceUnavailable(
-                "MMS SDC file_names 与 file_info 返回的文件集合不一致，拒绝生成不完整下载计划。"
-            )
-        if payload.get("files_were_truncated") is True:
-            query_start = params.get("start_date", "未指定")
-            query_end = params.get("end_date")
-            if query_end is not None:
-                query_end = (date.fromisoformat(query_end) - timedelta(days=1)).isoformat()
-            else:
-                query_end = "未指定"
-            raise ResolveError(
-                f"MMS SDC target {target.user_path} 查询日期范围 {query_start} -> {query_end} "
-                "的结果被截断，不能生成完整的下载计划。"
-            )
-
-        files: list[RemoteFile] = []
-        for api_path, file_name in zip(api_paths, names_from_paths):
-            record = record_by_name[file_name]
-            archive_parts = self._archive_parts(api_path, target, product_parts, record)
-            if target.file_glob is not None and not fnmatch.fnmatchcase(file_name, target.file_glob):
-                continue
-            expected_prefix = tuple(part.lower() for part in product_parts)
-            if tuple(part.lower() for part in archive_parts[: len(expected_prefix)]) != expected_prefix:
-                raise SourceUnavailable(f"MMS SDC 返回了目标产品之外的路径: {api_path!r}")
-            file_interval = _file_interval(file_name, archive_parts[:-1])
-            file_day = file_interval[0] if file_interval is not None else None
-            if target.start_date is not None and target.end_date is not None:
-                if file_day is None or not (target.start_date <= file_day <= target.end_date):
-                    continue
-
-            local_rel_path = mms_local_rel_path(archive_parts[:-1], file_name)
-            version_text, version = parse_version(file_name)
-            year, month = local_rel_path.parts[-3:-1]
-            encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in archive_parts)
-            remote_url = f"{self.root_url.rstrip('/')}/{encoded_path}"
-            files.append(
-                RemoteFile(
-                    source=self.source,
-                    mission="mms",
-                    spacecraft=archive_parts[0],
-                    user_path=target.user_path,
-                    resolved_remote_dir=remote_url.rsplit("/", 1)[0] + "/",
-                    remote_url=remote_url,
-                    local_rel_path=local_rel_path,
-                    file_name=file_name,
-                    year=year,
-                    month=month,
-                    version_text=version_text,
-                    version=version,
-                    size=(
-                        record.get("file_size")
-                        if type(record.get("file_size")) is int and record["file_size"] >= 0
-                        else None
-                    ),
-                    logical_key=(*local_rel_path.parts[:-1], logical_base_name(file_name)),
-                )
-            )
-        if not files:
-            raise DateTargetUnavailable(f"MMS SDC 请求时间没有可下载文件: {target.user_path}")
-        return files
 
 
 CSA_PRODUCT_MAP = {
@@ -782,7 +488,6 @@ class EsaCsaSourceAdapter:
             "ORDER BY file_start_date,file_name"
         )
         rows = self.fetch_csv(query)
-        self.stats.remote_dirs += 1
         local_parts = (mission, *path_parts, *(part for part in (target.year, target.month) if part is not None))
         files: list[RemoteFile] = []
         for row in rows:
@@ -797,20 +502,17 @@ class EsaCsaSourceAdapter:
                 self.logger.warning("ignored unsafe CSA file name=%r error=%s", original_name, exc)
                 continue
             archive_name = csa_archive_name(original_name)
-            version_text, version = parse_version(archive_name)
+            version = parse_version(archive_name)[1]
             files.append(
                 RemoteFile(
                     source=self.source,
                     mission=mission,
-                    spacecraft=spacecraft,
                     user_path=target.user_path,
-                    resolved_remote_dir=self.tap_url,
                     remote_url=csa_download_url(dataset_id, file_start, file_end),
                     local_rel_path=Path(*local_parts) / archive_name,
                     file_name=archive_name,
                     year=target.year,
                     month=target.month,
-                    version_text=version_text,
                     version=version,
                     size=None,
                     logical_key=(*local_parts, logical_base_name(original_name)),
@@ -891,15 +593,12 @@ class NmdbSourceAdapter:
                 RemoteFile(
                     source=self.source,
                     mission="nmdb",
-                    spacecraft=None,
                     user_path=target.user_path,
-                    resolved_remote_dir=self.endpoint,
                     remote_url=remote_url,
                     local_rel_path=Path(*local_parts) / file_name,
                     file_name=file_name,
                     year=str(year),
                     month=None,
-                    version_text=None,
                     version=None,
                     size=None,
                     logical_key=(*local_parts, file_name),
@@ -914,17 +613,11 @@ def adapter_for(
     options: Options,
     stats: ResolveStats,
     logger: logging.Logger,
-    lasp_limiter: LaspRequestLimiter | None = None,
-    console=None,
 ):
     if source == "spdf":
         return SpdfSourceAdapter(options, stats, logger)
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
-    if source == "official" and mission == "mms":
-        if lasp_limiter is None:
-            raise RuntimeError("MMS SDC adapter requires the shared LASP limiter")
-        return MmsOfficialSourceAdapter(options, stats, logger, lasp_limiter, console)
     if source == "official" and mission == "cluster":
         return EsaCsaSourceAdapter(options, stats, logger)
     if source == "official" and mission == "nmdb":
@@ -932,7 +625,7 @@ def adapter_for(
     raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
 
 
-def select_latest_remote(files: list[RemoteFile], stats: ResolveStats) -> list[RemoteFile]:
+def select_latest_remote(files: list[RemoteFile]) -> list[RemoteFile]:
     selected: dict[tuple[str, ...], RemoteFile] = {}
     passthrough: list[RemoteFile] = []
     for item in files:
@@ -943,10 +636,7 @@ def select_latest_remote(files: list[RemoteFile], stats: ResolveStats) -> list[R
         if current is None or current.version is None:
             selected[item.logical_key] = item
         elif compare_versions(item.version, current.version) > 0:
-            stats.remote_lower_versions_skipped += 1
             selected[item.logical_key] = item
-        else:
-            stats.remote_lower_versions_skipped += 1
     return sorted([*passthrough, *selected.values()], key=lambda item: str(item.local_rel_path))
 
 
@@ -957,16 +647,10 @@ class ResolverSession:
         self,
         options: Options,
         logger: logging.Logger,
-        console=None,
-        lasp_limiter: LaspRequestLimiter | None = None,
     ) -> None:
         self.options = options
         self.logger = logger
-        self.console = console
         self.stats = ResolveStats()
-        self.lasp_limiter = lasp_limiter if lasp_limiter is not None else LaspRequestLimiter(
-            options.lasp_min_request_interval_seconds
-        )
         self._adapters: dict[tuple[str, str], object] = {}
 
     def adapter(self, source: str, mission: str):
@@ -978,8 +662,6 @@ class ResolverSession:
                 self.options,
                 self.stats,
                 self.logger,
-                self.lasp_limiter,
-                self.console,
             )
         return self._adapters[key]
 
@@ -989,9 +671,7 @@ def _short_message(message: object, limit: int = 180) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _source_label(source: str, mission: str | None = None) -> str:
-    if source == "official" and mission == "mms":
-        return "MMS SDC (LASP)"
+def source_label(source: str, mission: str | None = None) -> str:
     if source == "official" and mission == "cluster":
         return "ESA CSA"
     if source == "official" and mission == "nmdb":
@@ -1018,37 +698,31 @@ def resolve_targets(
         prefix = f"[读取 {display_index}/{total_targets}] {target.user_path}"
         mission = target.parts[0].lower()
         if console is not None and options.progress:
-            console.print(f"{prefix}  尝试 {_source_label(source, mission)}...")
+            console.print(f"{prefix}  尝试 {source_label(source, mission)}...")
         try:
             adapter = resolver.adapter(source, mission)
-            files = select_latest_remote(adapter.resolve_target(target), resolver.stats)
+            files = select_latest_remote(adapter.resolve_target(target))
         except AmbiguityError:
             raise
         except DateTargetUnavailable as exc:
-            resolver.stats.skipped_date_targets += 1
-            resolver.stats.add_warning(str(exc))
             logger.warning("date target unavailable for %s via %s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  {_source_label(source, mission)} 无该时间数据，跳过")
+                console.print(f"{prefix}  {source_label(source, mission)} 无该时间数据，跳过")
             continue
         except SourceUnavailable as exc:
-            resolver.stats.source_unavailable += 1
             logger.warning("source unavailable for group target=%s source=%s: %s", target.user_path, source, exc)
             if console is not None and options.progress:
-                console.print(f"{prefix}  {_source_label(source, mission)} 读取失败: {_short_message(exc)}")
+                console.print(f"{prefix}  {source_label(source, mission)} 读取失败: {_short_message(exc)}")
             raise SourceGroupUnavailable(source, target.user_path, exc) from exc
         except ResolveError:
             raise
 
         if not files:
-            resolver.stats.skipped_date_targets += 1
             message = f"{source} 正常响应但没有返回文件: {target.user_path}"
-            resolver.stats.add_warning(message)
             logger.warning(message)
             continue
         if console is not None and options.progress:
-            console.print(f"{prefix}  {_source_label(source, mission)} 解析到 {len(files)} 个远程文件")
+            console.print(f"{prefix}  {source_label(source, mission)} 解析到 {len(files)} 个远程文件")
         resolved.extend(files)
 
-    resolver.stats.remote_files += len(resolved)
     return resolved, resolver.stats
