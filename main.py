@@ -75,20 +75,15 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
         console.print(
             f"  NMDB 请求启动最小间隔: {options.nmdb_min_request_interval_seconds:g}s，强制串行"
         )
-    ranges = list(dict.fromkeys((item.start_date, item.end_date) for item in targets))
-    if len(ranges) == 1:
-        start, end = ranges[0]
-        text = f"{start} -> {end}" if start is not None and end is not None else "不按时间过滤"
-        console.print(f"  时间范围: {text}")
-    else:
-        console.print(f"  时间范围: {len(ranges)} 组（树分支覆盖）")
     console.print()
 
 
 def print_target_summary(targets: list[UserTarget], console: Console) -> None:
     console.print(f"树形目标: {len(targets)} 个叶子")
     for target in targets:
-        console.print(f"  {target.user_path}")
+        start, end = target.start_date, target.end_date
+        text = f"{start} -> {end}" if start is not None and end is not None else "不按时间过滤"
+        console.print(f"  {target.user_path}  {text}")
     console.print()
 
 

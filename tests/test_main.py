@@ -44,7 +44,7 @@ class MainContractTests(OfflineTestCase):
             main.print_target_summary(targets, main.Console())
         text = output.getvalue()
         self.assertIn("树形目标: 4 个叶子", text)
-        self.assertIn("mms/mms1/mec/srvy/l2/epht89q", text)
+        self.assertIn("  mms/mms1/mec/srvy/l2/epht89q  2024-01-01 -> 2024-01-31\n", text)
 
     def test_config_error_returns_2_without_console_traceback(self) -> None:
         logger = mock.Mock(spec=logging.Logger)

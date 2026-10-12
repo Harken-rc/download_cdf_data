@@ -8,7 +8,7 @@ DOWNLOAD_TREE = {
     "$source_priority": ["cdaweb", "spdf"],
     "mms": {
         "mms1": {
-            "$time_range": ("2021-07-01", "2022-12-31"),   # 2021-01~06 已 100% 完成
+            "$time_range": ("2021-08-01", "2022-12-31"),   # 2021-01~06 已 100% 完成
             "edp": {"brst": {"l2": {"dce": {}}}},
         },
         "mms2": {
