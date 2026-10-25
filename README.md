@@ -1,13 +1,12 @@
 # 公共科学数据树形下载器
 
-这个程序用于读取和下载公开科学数据。通用任务和 MMS 任务使用 CDAWeb/SPDF 归档树；Cluster 任务支持 ESA CSA 官方源。NMDB 任务则直接生成官方 NEST 查询 URL，不遍历不存在的远程目录。它不假定通用归档目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
+这个程序用于读取和下载公开科学数据。所有任务都从 CDAWeb 归档树读取；MMS 任务还可在 CDAWeb 失败时回退到 SPDF。它不假定通用归档目录一定包含 spacecraft、instrument、year 和 month 等固定层级。
 
 程序只依赖 Python 标准库，支持：
 
 - 任意 CDAWeb 目录层级和文件类型；
 - 单一树形配置；
 - CDAWeb 与 SPDF 数据源回退；
-- NMDB 官方 NEST ASCII 查询、按年切分和响应内容校验；
 - 日期目录和常见日期文件名过滤；
 - 远程目录缓存、有限并发和重试；
 - 带远程校验标识的安全断点续传；
@@ -18,7 +17,7 @@
 - `config.py`：唯一需要用户修改的文件，配置下载目录、时间范围和数据树。
 - `main.py`：唯一运行入口。
 - `core.py`：数据模型、配置校验和公共函数。
-- `sources.py`：CDAWeb/SPDF 目录读取、树遍历、日期过滤及官方查询型适配器。
+- `sources.py`：CDAWeb/SPDF 目录读取、树遍历和日期过滤。
 - `downloads.py`：本地计划、续传、校验和并发下载。
 - `tests/`：不访问公网的离线回归测试。
 
@@ -53,8 +52,7 @@ python main.py --yes
 DOWNLOAD_TREE = {
     "$download_dir": "/Volumes/KIOXIA/data",
     "$time_range": ("2026-01-01", "2026-04-01"),
-    "$source_priority": ["official", "cdaweb", "spdf"],
-    "$nmdb_min_request_interval_seconds": 3,
+    "$source_priority": ["cdaweb", "spdf"],
 
     "mms": {
         "mms2": {
@@ -72,51 +70,20 @@ DOWNLOAD_TREE = {
 
 - `$download_dir` 是本地下载根目录。
 - `$time_range` 是包含首尾日期的闭区间。
-- `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
-- `$nmdb_min_request_interval_seconds` 限制 NMDB 新请求的启动频率，默认 3 秒；NMDB 下载始终串行。
+- `$source_priority` 只影响 MMS 目标的数据源尝试顺序，可用值为 `cdaweb`、`spdf`；默认顺序为 `["cdaweb", "spdf"]`。
 - `$overwrite_lower_version` 允许用远端更高版本替换本地已有的更低版本，默认 `False`。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
 - 本地完整保留 CDAWeb 相对路径，不重新组织目录。
 
-`official` 会按 mission 路由：Cluster 使用 ESA CSA，NMDB 使用官方 NEST CGI；MMS 和其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始。`$source_priority`、`$nmdb_min_request_interval_seconds` 和 `$overwrite_lower_version` 只能写在根节点。
+数据源规则：MMS 目标按 `$source_priority` 的顺序依次尝试 `cdaweb`、`spdf`，失败才回退到下一个；其它所有 mission 只用 `cdaweb`，不会尝试 `spdf`。`$source_priority` 和 `$overwrite_lower_version` 只能写在根节点。
 
 上例文件会保存为：
 
 ```text
 <download_dir>/mms/mms2/fgm/brst/l2/...
 ```
-
-### NMDB 官方数据
-
-NMDB 的树层级固定为 `nmdb/<tabchoice>/<dtype>/<station>`，例如：
-
-```python
-DOWNLOAD_TREE = {
-    "$download_dir": "~/Downloads",
-    "$time_range": ("2009-08-01", "2026-09-22"),
-    "$source_priority": ["official"],
-    "$nmdb_min_request_interval_seconds": 3,
-    "nmdb": {
-        "1h": {
-            "corr_for_efficiency": {
-                "OULU": {},
-                "SOPO": {},
-                "ATHN": {},
-            },
-        },
-    },
-}
-```
-
-`tabchoice` 可用 `1h`、`ori`、`revori`；`dtype` 可用 `corr_for_efficiency`、`corr_for_pressure`、`uncorrected`、`pressure_mbar`。台站代码必须是 3–6 位大写字母或数字。时间范围按自然年切分，首年和末年按实际边界裁剪；每个台站每年保存一个文件，例如：
-
-```text
-<download_dir>/nmdb/1h/corr_for_efficiency/OULU/nmdb_OULU_1h_corr_for_efficiency_2012.txt
-```
-
-NMDB 查询固定使用 `https://www.nmdb.eu/nest/draw_graph.php`、`wget=1`、`output=ascii` 和 `yunits=0`。下载完成后必须检测到 `QUERY RESULTS SUMMARY` 才会原子落盘；HTML 错误页会进入重试。只有查询头而没有数据行表示该台站该年无数据，文件仍会保留并记录 warning。
 
 ### 同时选择不同任务
 
@@ -233,7 +200,6 @@ CDAWeb 全部历史目录并不存在唯一的日期命名规范，因此程序�
 ## 断点续传与换源
 
 - 文件先写入同目录的 `<filename>.part`，验证成功后再原子替换正式文件。
-- NMDB CGI 不支持 HTTP Range；NMDB 的旧 `.part` 不会续传，每次尝试都从零完整下载。
 - 续传元数据保存在 `<filename>.part.meta`。
 - 只有 URL 以及强 ETag 或 Last-Modified 与部分文件匹配时才会发送 `If-Range` 续传。
 - 校验标识变化、Range 无效或服务器不支持续传时会从头下载，不会把不同远程对象拼接到一起。

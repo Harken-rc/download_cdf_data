@@ -35,7 +35,7 @@ class DownloadIntegrityTests(OfflineTestCase):
         raw.update(
             {
                 "download_dir": str(download_dir),
-                "source_priority": ["cdaweb", "official"],
+                "source_priority": ["cdaweb", "spdf"],
                 "max_concurrent": 1,
                 "max_retries": retries,
                 "timeout_seconds": 2,
@@ -637,52 +637,6 @@ class DownloadIntegrityTests(OfflineTestCase):
         for value in ("-1", "nan", "inf", "not-a-number"):
             with self.subTest(value=value):
                 self.assertGreaterEqual(downloads.retry_wait(1, value), 0)
-
-    def test_cluster_official_keeps_the_urllib_backend(self) -> None:
-        def callback(handler):
-            send_response(handler, 200, CDF_PAYLOAD)
-
-        with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
-            root = Path(temp_dir)
-            options = self.make_options(root)
-            task = self.make_task(
-                root,
-                server.url,
-                local_path=root / "cluster" / "data.cdf",
-                source="official",
-                mission="cluster",
-            )
-            written = self.run_download(task, options, expected_size=len(CDF_PAYLOAD))
-
-            self.assertEqual(len(CDF_PAYLOAD), written)
-            self.assertEqual(CDF_PAYLOAD, task.local_path.read_bytes())
-
-    def test_cdaweb_and_cluster_official_download_successfully(self) -> None:
-        cases = (
-            ("cdaweb", "mms", Path("cdaweb/data.cdf")),
-            ("official", "cluster", Path("cluster/data.cdf")),
-        )
-        for source, mission, rel_path in cases:
-            with self.subTest(source=source, mission=mission):
-                def callback(handler):
-                    send_response(handler, 200, CDF_PAYLOAD)
-
-                with tempfile.TemporaryDirectory() as temp_dir, LocalHTTPServer(callback) as server:
-                    root = Path(temp_dir)
-                    options = self.make_options(root)
-                    task = self.make_task(
-                        root,
-                        server.url,
-                        local_path=root / rel_path,
-                        source=source,
-                        mission=mission,
-                    )
-                    written = self.run_download(
-                        task,
-                        options,
-                        expected_size=len(CDF_PAYLOAD),
-                    )
-                self.assertEqual(len(CDF_PAYLOAD), written)
 
     def test_spdf_keeps_the_urllib_backend(self) -> None:
         def callback(handler):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -65,7 +64,6 @@ class Options:
     overwrite_lower_version: bool
     progress: bool
     cache_remote_listing: bool
-    nmdb_min_request_interval_seconds: float
 
 
 @dataclass(frozen=True)
@@ -393,23 +391,12 @@ def _require_positive_int(raw: dict, field: str) -> int:
     return value
 
 
-def _require_nonnegative_number(raw: dict, field: str) -> float:
-    value = raw[field]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigError(f"DOWNLOAD_OPTIONS['{field}'] 必须是 >= 0 的有限数字。")
-    parsed = float(value)
-    if not math.isfinite(parsed) or parsed < 0:
-        raise ConfigError(f"DOWNLOAD_OPTIONS['{field}'] 必须是 >= 0 的有限数字。")
-    return parsed
-
-
 def validate_options(raw: dict) -> Options:
     if not isinstance(raw, dict):
         raise ConfigError("DOWNLOAD_OPTIONS 必须是 dict。")
     required = {
         "download_dir", "source_priority", "max_concurrent", "max_retries", "timeout_seconds",
         "confirm_before_download", "resume", "overwrite_lower_version", "progress", "cache_remote_listing",
-        "nmdb_min_request_interval_seconds",
     }
     missing = sorted(required - set(raw))
     unknown = sorted(set(raw) - required)
@@ -424,11 +411,11 @@ def validate_options(raw: dict) -> Options:
 
     priorities = raw["source_priority"]
     if not isinstance(priorities, (list, tuple)) or not priorities:
-        raise ConfigError("source_priority 必须是非空 list，例如 ['cdaweb', 'official']。")
+        raise ConfigError("source_priority 必须是非空 list，例如 ['cdaweb', 'spdf']。")
     if not all(isinstance(item, str) and item.strip() for item in priorities):
         raise ConfigError("source_priority 内必须都是非空字符串。")
     source_priority = tuple(item.strip().lower() for item in priorities)
-    invalid = [item for item in source_priority if item not in {"spdf", "cdaweb", "official"}]
+    invalid = [item for item in source_priority if item not in {"spdf", "cdaweb"}]
     if invalid:
         raise ConfigError(f"source_priority 包含不支持的数据源: {invalid}")
     if len(set(source_priority)) != len(source_priority):
@@ -447,9 +434,6 @@ def validate_options(raw: dict) -> Options:
         overwrite_lower_version=_require_bool(raw, "overwrite_lower_version"),
         progress=_require_bool(raw, "progress"),
         cache_remote_listing=_require_bool(raw, "cache_remote_listing"),
-        nmdb_min_request_interval_seconds=_require_nonnegative_number(
-            raw, "nmdb_min_request_interval_seconds"
-        ),
     )
 
 
@@ -496,10 +480,9 @@ def month_bounds(year: str, month: str | None) -> tuple[date, date]:
 
 
 DEFAULT_TREE_OPTIONS = {
-    "source_priority": ["official", "cdaweb", "spdf"],
+    "source_priority": ["cdaweb", "spdf"],
     "max_concurrent": 5,
     "max_retries": 5,
-    "nmdb_min_request_interval_seconds": 3,
     "timeout_seconds": 60,
     "confirm_before_download": True,
     "resume": True,
@@ -520,7 +503,6 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         "$time_range",
         "$file_glob",
         "$source_priority",
-        "$nmdb_min_request_interval_seconds",
         "$overwrite_lower_version",
     }
     unknown_controls: list[str] = []
@@ -533,8 +515,6 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
     options_raw["download_dir"] = raw_dir
     if "$source_priority" in raw:
         options_raw["source_priority"] = raw["$source_priority"]
-    if "$nmdb_min_request_interval_seconds" in raw:
-        options_raw["nmdb_min_request_interval_seconds"] = raw["$nmdb_min_request_interval_seconds"]
     if "$overwrite_lower_version" in raw:
         options_raw["overwrite_lower_version"] = raw["$overwrite_lower_version"]
     options = validate_options(options_raw)
@@ -576,8 +556,6 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$download_dir 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$source_priority" and parts:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
-                if key == "$nmdb_min_request_interval_seconds" and parts:
-                    raise ConfigError("$nmdb_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$overwrite_lower_version" and parts:
                     raise ConfigError("$overwrite_lower_version 只能写在 DOWNLOAD_TREE 根节点。")
                 continue

@@ -22,7 +22,7 @@ from tests.support import OfflineTestCase
 TEST_DOWNLOAD_TREE = {
     "$download_dir": "/tmp/data",
     "$time_range": ("2022-10-01", "2026-08-01"),
-    "$source_priority": ["official", "cdaweb", "spdf"],
+    "$source_priority": ["cdaweb", "spdf"],
     "mms": {
         "mms1": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
         "mms2": {"mec": {"srvy": {"l2": {"epht89q": {}}}}},
@@ -36,7 +36,7 @@ class OptionsValidationTests(OfflineTestCase):
     def valid_options(self, download_dir: Path) -> dict:
         raw = copy.deepcopy(DEFAULT_TREE_OPTIONS)
         raw["download_dir"] = str(download_dir)
-        raw["source_priority"] = ["cdaweb", "official"]
+        raw["source_priority"] = ["cdaweb", "spdf"]
         raw["max_concurrent"] = 2
         raw["max_retries"] = 2
         raw["timeout_seconds"] = 2
@@ -87,28 +87,22 @@ class OptionsValidationTests(OfflineTestCase):
     def test_spdf_is_a_supported_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             raw = self.valid_options(Path(temp_dir))
-            raw["source_priority"] = ["spdf", "cdaweb", "official"]
+            raw["source_priority"] = ["spdf", "cdaweb"]
             options = validate_options(raw)
-            self.assertEqual(("spdf", "cdaweb", "official"), options.source_priority)
+            self.assertEqual(("spdf", "cdaweb"), options.source_priority)
 
-    def test_nmdb_request_interval_requires_a_nonnegative_finite_number(self) -> None:
+    def test_official_source_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            for invalid in (True, -1, float("inf"), float("nan"), "3"):
-                with self.subTest(invalid=invalid):
-                    raw = self.valid_options(Path(temp_dir))
-                    raw["nmdb_min_request_interval_seconds"] = invalid
-                    with self.assertRaises(ConfigError):
-                        validate_options(raw)
-
             raw = self.valid_options(Path(temp_dir))
-            raw["nmdb_min_request_interval_seconds"] = 1.5
-            self.assertEqual(1.5, validate_options(raw).nmdb_min_request_interval_seconds)
+            raw["source_priority"] = ["cdaweb", "official"]
+            with self.assertRaises(ConfigError):
+                validate_options(raw)
 
 class DownloadTreeTests(OfflineTestCase):
     def test_fixture_tree_expands_to_folder_leaf_targets(self) -> None:
         options, targets = validate_download_tree(copy.deepcopy(TEST_DOWNLOAD_TREE))
         self.assertEqual("/tmp/data", str(options.download_dir))
-        self.assertEqual(("official", "cdaweb", "spdf"), options.source_priority)
+        self.assertEqual(("cdaweb", "spdf"), options.source_priority)
         self.assertEqual(5, options.max_concurrent)
         self.assertEqual(4, len(targets))
         self.assertEqual(
@@ -120,14 +114,14 @@ class DownloadTreeTests(OfflineTestCase):
     def test_tree_source_priority_can_be_configured_at_root(self) -> None:
         raw = {
             "$download_dir": "/tmp/data",
-            "$source_priority": ["official", "spdf"],
+            "$source_priority": ["spdf", "cdaweb"],
             "mms": {"mms1": {"fgm": {"brst": {"l2": {}}}}},
         }
         options, _targets = validate_download_tree(raw)
-        self.assertEqual(("official", "spdf"), options.source_priority)
+        self.assertEqual(("spdf", "cdaweb"), options.source_priority)
 
     def test_tree_source_priority_reuses_strict_validation(self) -> None:
-        for invalid in ([], "official", ["official", "official"], ["unknown"]):
+        for invalid in ([], "official", ["cdaweb", "official"], ["unknown"]):
             with self.subTest(invalid=invalid):
                 raw = {"$download_dir": "/tmp/data", "$source_priority": invalid, "mms": {}}
                 with self.assertRaises(ConfigError):
@@ -136,15 +130,16 @@ class DownloadTreeTests(OfflineTestCase):
     def test_tree_source_priority_is_root_only(self) -> None:
         raw = {
             "$download_dir": "/tmp/data",
-            "mms": {"$source_priority": ["official"], "mms1": {"fgm": {}}},
+            "mms": {"$source_priority": ["cdaweb"], "mms1": {"fgm": {}}},
         }
         with self.assertRaises(ConfigError):
             validate_download_tree(raw)
 
-    def test_nmdb_request_interval_is_root_only(self) -> None:
+    def test_nmdb_request_interval_is_an_unknown_control(self) -> None:
         raw = {
             "$download_dir": "/tmp/data",
-            "nmdb": {"$nmdb_min_request_interval_seconds": 1, "1h": {}},
+            "$nmdb_min_request_interval_seconds": 1,
+            "ace": {"mag": {}},
         }
         with self.assertRaises(ConfigError):
             validate_download_tree(raw)

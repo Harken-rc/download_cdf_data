@@ -114,7 +114,9 @@ class MainContractTests(OfflineTestCase):
         self.assertEqual(["ace/mag", "omni/high_res_omni"], calls)
 
     def test_source_timeout_does_not_pollute_later_targets(self) -> None:
-        options, targets = validate_download_tree(_tree(("ace", "mag"), ("omni", "high_res_omni")))
+        options, targets = validate_download_tree(
+            _tree(("mms", "mms1", "fgm", "brst", "l2"), ("mms", "mms2", "fgm", "brst", "l2"))
+        )
         calls: list[tuple[str, str]] = []
 
         def fake_resolve(items, *_args, **kwargs):
@@ -130,16 +132,25 @@ class MainContractTests(OfflineTestCase):
             )
         self.assertEqual(0, code)
         self.assertEqual(
-            [("ace/mag", "cdaweb"), ("ace/mag", "spdf"), ("omni/high_res_omni", "cdaweb")],
+            [
+                ("mms/mms1/fgm/brst/l2", "cdaweb"),
+                ("mms/mms1/fgm/brst/l2", "spdf"),
+                ("mms/mms2/fgm/brst/l2", "cdaweb"),
+            ],
             calls,
         )
 
-    def test_non_official_mission_targets_skip_official_source(self) -> None:
-        options, targets = validate_download_tree(_tree(("ace", "mag")))
-        self.assertEqual(("cdaweb", "spdf"), main.target_source_priority(targets[0], options))
+    def test_target_source_priority_routes_by_mission(self) -> None:
+        mms_options, mms_targets = validate_download_tree(_tree(("mms", "mms1", "fgm", "brst", "l2")))
+        self.assertEqual(("cdaweb", "spdf"), main.target_source_priority(mms_targets[0], mms_options))
+
+        for mission in ("themis", "cluster", "ace"):
+            with self.subTest(mission=mission):
+                options, targets = validate_download_tree(_tree((mission, "data")))
+                self.assertEqual(("cdaweb",), main.target_source_priority(targets[0], options))
 
     def test_download_timeout_re_resolves_target_from_next_source(self) -> None:
-        options, targets = validate_download_tree(_tree(("ace", "mag")))
+        options, targets = validate_download_tree(_tree(("mms", "mms1", "fgm", "brst", "l2")))
         sources_seen: list[str] = []
 
         def fake_resolve(_targets, *_args, **kwargs):
@@ -161,7 +172,7 @@ class MainContractTests(OfflineTestCase):
         self.assertEqual(["cdaweb", "spdf"], sources_seen)
 
     def test_all_sources_exhausted_reports_each_source(self) -> None:
-        options, targets = validate_download_tree(_tree(("ace", "mag")))
+        options, targets = validate_download_tree(_tree(("mms", "mms1", "fgm", "brst", "l2")))
 
         def fail(items, *_args, **kwargs):
             source = kwargs["source"]
@@ -175,3 +186,20 @@ class MainContractTests(OfflineTestCase):
         message = str(caught.exception)
         for source in ("cdaweb", "spdf"):
             self.assertIn(source, message)
+
+    def test_non_mms_target_does_not_fall_back_to_spdf(self) -> None:
+        options, targets = validate_download_tree(_tree(("themis", "mag")))
+
+        def fail(items, *_args, **kwargs):
+            source = kwargs["source"]
+            raise SourceGroupUnavailable(source, items[0].user_path, "timeout")
+
+        with mock.patch.object(main, "resolve_targets", side_effect=fail), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ResolveError) as caught:
+                main.run_targets(
+                    targets, options, False, Path("test.log"), main.Console(), mock.Mock(spec=logging.Logger)
+                )
+        message = str(caught.exception)
+        self.assertIn("全部数据源均不可用", message)
+        self.assertIn("cdaweb", message)
+        self.assertNotIn("spdf", message)

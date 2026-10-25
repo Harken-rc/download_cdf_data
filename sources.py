@@ -1,11 +1,9 @@
-"""Remote directory and official-source adapters."""
+"""Remote directory and archive-source adapters."""
 
 from __future__ import annotations
 
-import csv
 import fnmatch
 import html
-import io
 import logging
 import random
 import re
@@ -38,9 +36,6 @@ from core import (
     parse_approx_size_text,
     parse_size_text,
     parse_version,
-    split_target_date,
-    strip_data_suffix,
-    target_date_bounds,
     validate_path_segment,
     compare_versions,
 )
@@ -404,209 +399,6 @@ class SpdfSourceAdapter(CdawebSourceAdapter):
     root_url = "https://spdf.gsfc.nasa.gov/pub/data"
 
 
-CSA_PRODUCT_MAP = {
-    ("efw", "efield_3dvect_spinreso_l3_inertialframe"): "CP_EFW_L3_E3D_INERT",
-    ("efw", "driftvelo_3dvect_spinreso_l3_inertialframe"): "CP_EFW_L3_V3D_INERT",
-}
-
-
-def csa_time_text(value: str) -> str:
-    match = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})", value)
-    return f"{match.group(1)}T{match.group(2)}.000Z" if match else value
-
-
-def csa_download_url(dataset_id: str, start_time: str, end_time: str) -> str:
-    query = urllib.parse.urlencode({
-        "DATASET_ID": dataset_id,
-        "retrieval_type": "PRODUCT",
-        "retrieval_access": "DIRECT",
-        "START_DATE": csa_time_text(start_time),
-        "END_DATE": csa_time_text(end_time),
-    })
-    return f"https://csa.esac.esa.int/csa-sl-tap/data?{query}"
-
-
-def csa_archive_name(file_name: str) -> str:
-    return f"{strip_data_suffix(file_name)}.tgz"
-
-
-class EsaCsaSourceAdapter:
-    source = "official"
-    tap_url = "https://csa.esac.esa.int/csa-sl-tap/tap/sync"
-
-    def __init__(self, options: Options, stats: ResolveStats, logger: logging.Logger) -> None:
-        self.options = options
-        self.stats = stats
-        self.logger = logger
-
-    def dataset_id_for(self, spacecraft: str, instrument: str, product_parts: tuple[str, ...]) -> str:
-        if re.fullmatch(r"c[1-4]", spacecraft.lower()) is None:
-            raise SourceUnavailable(f"CSA official 只支持 Cluster C1-C4，当前是 {spacecraft!r}。")
-        product_key = "/".join(product_parts).lower()
-        suffix = CSA_PRODUCT_MAP.get((instrument.lower(), product_key))
-        if suffix is None:
-            raise SourceUnavailable(f"CSA official 尚未配置产品映射: {instrument}/{product_key}")
-        return f"{spacecraft.upper()}_{suffix}"
-
-    def fetch_csv(self, query: str) -> list[dict[str, str]]:
-        url = f"{self.tap_url}?{urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query})}"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=self.options.timeout_seconds) as response:
-                content_type = response.headers.get("Content-Type", "").lower()
-                if any(marker in content_type for marker in ("application/json", "application/xml", "text/xml")):
-                    raise SourceUnavailable(f"CSA TAP 返回错误文档 Content-Type={content_type}")
-                text = response.read().decode("utf-8", errors="replace")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-            raise SourceUnavailable(f"CSA TAP 查询失败: {exc}") from exc
-        if text.lstrip().startswith("<"):
-            raise SourceUnavailable(f"CSA TAP 返回非 CSV 响应: {text[:160]}")
-        reader = csv.DictReader(io.StringIO(text))
-        required = {"dataset_id", "file_name", "file_start_date", "file_end_date"}
-        if reader.fieldnames is None or not required.issubset(set(reader.fieldnames)):
-            raise SourceUnavailable(f"CSA TAP CSV 字段不完整: {reader.fieldnames}")
-        return list(reader)
-
-    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
-        mission = target.parts[0].lower()
-        if mission != "cluster":
-            raise SourceUnavailable("ESA CSA official 适配器只支持 cluster。")
-        path_parts, _year, _month = split_target_date(target.parts[1:])
-        if len(path_parts) < 3:
-            raise ResolveError(f"CSA official 目标路径层级不足: {target.user_path}")
-        spacecraft, instrument, product_parts = path_parts[0], path_parts[1], path_parts[2:]
-        dataset_id = self.dataset_id_for(spacecraft, instrument, product_parts)
-        start, end = target_date_bounds(target)
-        if start is None or end is None:
-            raise ResolveError(f"CSA official 需要明确的下载日期范围: {target.user_path}")
-
-        query = (
-            "SELECT file_oid,dataset_id,file_name,file_path,file_size,file_start_date,file_end_date,logical_file_id "
-            "FROM csa.file "
-            f"WHERE dataset_id='{dataset_id}' "
-            f"AND file_start_date <= '{end:%Y-%m-%d}T23:59:59' "
-            f"AND file_end_date >= '{start:%Y-%m-%d}T00:00:00' "
-            "ORDER BY file_start_date,file_name"
-        )
-        rows = self.fetch_csv(query)
-        local_parts = (mission, *path_parts, *(part for part in (target.year, target.month) if part is not None))
-        files: list[RemoteFile] = []
-        for row in rows:
-            original_name = row.get("file_name", "").strip()
-            file_start = row.get("file_start_date", "").strip()
-            file_end = row.get("file_end_date", "").strip()
-            if not original_name or not file_start or not file_end:
-                continue
-            try:
-                validate_path_segment(original_name, "CSA file_name")
-            except ConfigError as exc:
-                self.logger.warning("ignored unsafe CSA file name=%r error=%s", original_name, exc)
-                continue
-            archive_name = csa_archive_name(original_name)
-            version = parse_version(archive_name)[1]
-            files.append(
-                RemoteFile(
-                    source=self.source,
-                    mission=mission,
-                    user_path=target.user_path,
-                    remote_url=csa_download_url(dataset_id, file_start, file_end),
-                    local_rel_path=Path(*local_parts) / archive_name,
-                    file_name=archive_name,
-                    year=target.year,
-                    month=target.month,
-                    version=version,
-                    size=None,
-                    logical_key=(*local_parts, logical_base_name(original_name)),
-                )
-            )
-        if not files:
-            raise DateTargetUnavailable(f"CSA official 请求时间没有可下载文件: {target.user_path}")
-        return files
-
-
-NMDB_TABCHOICES = {"1h", "ori", "revori"}
-NMDB_DTYPES = {
-    "corr_for_efficiency",
-    "corr_for_pressure",
-    "uncorrected",
-    "pressure_mbar",
-}
-NMDB_STATION_RE = re.compile(r"^[A-Z0-9]{3,6}$")
-
-
-class NmdbSourceAdapter:
-    """按台站和自然年生成 NMDB ASCII 查询，不尝试遍历远程目录。"""
-
-    source = "official"
-    endpoint = "https://www.nmdb.eu/nest/draw_graph.php"
-
-    def __init__(self, options: Options, stats: ResolveStats, logger: logging.Logger) -> None:
-        self.options = options
-        self.stats = stats
-        self.logger = logger
-
-    def resolve_target(self, target: UserTarget) -> list[RemoteFile]:
-        if len(target.parts) != 4 or target.parts[0].lower() != "nmdb":
-            raise ConfigError(
-                "NMDB 目标必须写成 nmdb/<tabchoice>/<dtype>/<station>。"
-            )
-        mission, tabchoice, dtype, station = target.parts
-        if tabchoice not in NMDB_TABCHOICES:
-            raise ConfigError(
-                f"NMDB tabchoice 不支持 {tabchoice!r}，可用值为 {sorted(NMDB_TABCHOICES)}。"
-            )
-        if dtype not in NMDB_DTYPES:
-            raise ConfigError(f"NMDB dtype 不支持 {dtype!r}，可用值为 {sorted(NMDB_DTYPES)}。")
-        if NMDB_STATION_RE.fullmatch(station) is None:
-            raise ConfigError(f"NMDB 台站代码必须匹配 ^[A-Z0-9]{{3,6}}$: {station!r}")
-
-        start, end = target_date_bounds(target)
-        if start is None or end is None:
-            raise ConfigError(f"NMDB 需要明确的 $time_range: {target.user_path}")
-
-        local_parts = (mission.lower(), tabchoice, dtype, station)
-        files: list[RemoteFile] = []
-        for year in range(start.year, end.year + 1):
-            fragment_start = max(start, date(year, 1, 1))
-            fragment_end = min(end, date(year, 12, 31))
-            params = (
-                ("wget", "1"),
-                ("stations[]", station),
-                ("output", "ascii"),
-                ("tabchoice", tabchoice),
-                ("dtype", dtype),
-                ("date_choice", "bydate"),
-                ("start_year", str(fragment_start.year)),
-                ("start_month", str(fragment_start.month)),
-                ("start_day", str(fragment_start.day)),
-                ("start_hour", "0"),
-                ("start_min", "0"),
-                ("end_year", str(fragment_end.year)),
-                ("end_month", str(fragment_end.month)),
-                ("end_day", str(fragment_end.day)),
-                ("end_hour", "23"),
-                ("end_min", "59"),
-                ("yunits", "0"),
-            )
-            remote_url = f"{self.endpoint}?{urllib.parse.urlencode(params, safe='[]')}"
-            file_name = f"nmdb_{station}_{tabchoice}_{dtype}_{year}.txt"
-            files.append(
-                RemoteFile(
-                    source=self.source,
-                    mission="nmdb",
-                    user_path=target.user_path,
-                    remote_url=remote_url,
-                    local_rel_path=Path(*local_parts) / file_name,
-                    file_name=file_name,
-                    year=str(year),
-                    month=None,
-                    version=None,
-                    size=None,
-                    logical_key=(*local_parts, file_name),
-                )
-            )
-        return files
-
-
 def adapter_for(
     source: str,
     mission: str,
@@ -618,10 +410,6 @@ def adapter_for(
         return SpdfSourceAdapter(options, stats, logger)
     if source == "cdaweb":
         return CdawebSourceAdapter(options, stats, logger)
-    if source == "official" and mission == "cluster":
-        return EsaCsaSourceAdapter(options, stats, logger)
-    if source == "official" and mission == "nmdb":
-        return NmdbSourceAdapter(options, stats, logger)
     raise SourceUnavailable(f"不支持的数据源/mission 组合: {source}/{mission}")
 
 
@@ -654,7 +442,7 @@ class ResolverSession:
         self._adapters: dict[tuple[str, str], object] = {}
 
     def adapter(self, source: str, mission: str):
-        key = (source, "archive") if source in {"cdaweb", "spdf"} else (source, mission)
+        key = (source, "archive")
         if key not in self._adapters:
             self._adapters[key] = adapter_for(
                 source,
@@ -672,11 +460,7 @@ def _short_message(message: object, limit: int = 180) -> str:
 
 
 def source_label(source: str, mission: str | None = None) -> str:
-    if source == "official" and mission == "cluster":
-        return "ESA CSA"
-    if source == "official" and mission == "nmdb":
-        return "NMDB"
-    return {"spdf": "SPDF", "cdaweb": "CDAWeb", "official": "Official"}.get(source, source)
+    return {"spdf": "SPDF", "cdaweb": "CDAWeb"}.get(source, source)
 
 
 def resolve_targets(

@@ -17,7 +17,6 @@ import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from enum import Enum, auto
 from pathlib import Path
 
 from core import (
@@ -41,15 +40,9 @@ CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+)", re.IGNORECASE)
 RETRIABLE_HTTP_CODES = {408, 425, 429}
 ERROR_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "text/xml")
 CDF_MAGICS = {bytes.fromhex("cdf30001"), bytes.fromhex("cdf26002"), bytes.fromhex("0000ffff")}
-NMDB_DATA_LINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2};", re.MULTILINE)
-
 
 class DownloadError(RuntimeError):
     """Base class for transfer failures."""
-
-
-class NmdbNoDataError(DownloadError):
-    """NMDB 已明确返回该时段没有数据。"""
 
 
 class TransientDownloadError(DownloadError):
@@ -76,35 +69,6 @@ class DownloadSourceUnavailable(DownloadError):
         self.target = target
         self.detail = str(message)
         super().__init__(f"{source} 在 {target} 下载失败: {message}")
-
-
-class NmdbRequestLimiter:
-    """约束共享 NMDB 请求的最小启动间隔。"""
-
-    def __init__(self, min_interval_seconds: float) -> None:
-        self.min_interval_seconds = min_interval_seconds
-        self._lock = threading.Lock()
-        self._next_start = 0.0
-
-    def wait_for_turn(self, cancel_event: threading.Event | None = None) -> None:
-        with self._lock:
-            delay = max(0.0, self._next_start - time.monotonic())
-            if delay:
-                if cancel_event is not None:
-                    if cancel_event.wait(delay):
-                        raise KeyboardInterrupt
-                else:
-                    time.sleep(delay)
-            self._next_start = time.monotonic() + self.min_interval_seconds
-
-
-class NmdbResponseStatus(Enum):
-    """NMDB CGI 响应的内容状态。"""
-
-    DATA = auto()
-    EMPTY = auto()
-    NO_DATA = auto()
-    INVALID = auto()
 
 
 def now_text() -> str:
@@ -193,23 +157,6 @@ def validate_data_file(path: Path, *, deep: bool = False) -> bool:
         return True
     except (OSError, EOFError, gzip.BadGzipFile, tarfile.TarError, zipfile.BadZipFile):
         return False
-
-
-def inspect_nmdb_response(path: Path) -> NmdbResponseStatus:
-    """识别 NMDB 数据、空结果、明确无数据和异常响应。"""
-
-    try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError as exc:
-        raise LocalFileError(f"无法读取 NMDB 临时文件 {path}: {exc}") from exc
-    if "no data available" in text.casefold():
-        return NmdbResponseStatus.NO_DATA
-    stripped = text.lstrip()
-    if stripped.startswith("<") or "QUERY RESULTS SUMMARY" not in text:
-        return NmdbResponseStatus.INVALID
-    if NMDB_DATA_LINE_RE.search(text) is not None:
-        return NmdbResponseStatus.DATA
-    return NmdbResponseStatus.EMPTY
 
 
 def local_file_from_path(download_dir: Path, path: Path) -> LocalFile | None:
@@ -417,8 +364,6 @@ def _prepare_response(
     expected_size: int | None,
     resume_validator: tuple[str, str] | None,
     file_name: str,
-    *,
-    allow_error_content_type: bool = False,
 ) -> tuple[str, int | None, int | None]:
     status = response.getcode()
     content_type = response.headers.get("Content-Type", "").lower()
@@ -434,7 +379,6 @@ def _prepare_response(
     if (
         any(marker in content_type for marker in ERROR_CONTENT_TYPES)
         and not expected_document
-        and not allow_error_content_type
     ):
         raise PermanentDownloadError(f"服务器返回错误文档 Content-Type={content_type}")
     response_length = _header_length(response.headers, "Content-Length")
@@ -575,7 +519,6 @@ def download_from_url(
     logger: logging.Logger,
     attempt_limit: int | None = None,
     cancel_event: threading.Event | None = None,
-    nmdb_limiter: NmdbRequestLimiter | None = None,
 ) -> int:
     ensure_within_root(options.download_dir, task.local_path)
     ensure_within_root(options.download_dir, task.temp_path)
@@ -589,23 +532,16 @@ def download_from_url(
 
     part_path = task.temp_path
     max_attempts = attempt_limit if attempt_limit is not None else options.max_retries
-    is_nmdb = task.source == "official" and task.mission.lower() == "nmdb"
     for attempt in range(1, max_attempts + 1):
         if cancel_event is not None and cancel_event.is_set():
             raise KeyboardInterrupt
-        if is_nmdb:
-            if nmdb_limiter is None:
-                raise RuntimeError("NMDB download requires the shared NMDB limiter")
-            # NMDB CGI 不支持 Range；任何旧 .part 都必须丢弃并从零开始。
-            _unlink_part(part_path)
-            nmdb_limiter.wait_for_turn(cancel_event)
         resume_validator: tuple[str, str] | None = None
         try:
             part_exists = part_path.exists()
             part_size = part_path.stat().st_size if part_exists else 0
         except OSError as exc:
             raise LocalFileError(f"无法读取临时文件状态 {part_path}: {exc}") from exc
-        if not is_nmdb and options.resume and part_exists and part_size > 0:
+        if options.resume and part_exists and part_size > 0:
             resume_validator = _load_resume_metadata(part_path, url)
             resume_from = part_size if resume_validator is not None else 0
         else:
@@ -645,13 +581,12 @@ def download_from_url(
                     expected_size,
                     resume_validator,
                     task.file_name,
-                    allow_error_content_type=is_nmdb,
                 )
                 if mode == "wb":
                     # A new validator must never coexist with bytes from an older object.
                     _unlink_part(part_path)
                     response_validator = _response_validator(response.headers)
-                    if response_validator is not None and not is_nmdb:
+                    if response_validator is not None:
                         _write_resume_metadata(part_path, url, *response_validator)
                 _write_response(response, part_path, mode, response_length, cancel_event)
 
@@ -666,17 +601,6 @@ def download_from_url(
                 if resume_from:
                     raise RestartDownloadError(f"续传后文件结构校验失败，已清理断点: {task.file_name}")
                 raise PermanentDownloadError(f"文件结构校验失败: {task.file_name}")
-            if is_nmdb:
-                nmdb_status = inspect_nmdb_response(part_path)
-                if nmdb_status is NmdbResponseStatus.NO_DATA:
-                    _unlink_part(part_path)
-                    raise NmdbNoDataError(f"NMDB 该时段无数据: {task.file_name}")
-                if nmdb_status is NmdbResponseStatus.INVALID:
-                    _unlink_part(part_path)
-                    raise TransientDownloadError(f"NMDB 响应内容校验失败: {task.file_name}")
-                if nmdb_status is NmdbResponseStatus.EMPTY:
-                    station = task.local_path.parent.name
-                    logger.warning(f"NMDB 台站 {station} 年份 {task.year} 无数据行，保留响应文件")
             if cancel_event is not None and cancel_event.is_set():
                 raise KeyboardInterrupt
             try:
@@ -733,7 +657,6 @@ def execute_task(
     console,
     logger: logging.Logger,
     cancel_event: threading.Event,
-    nmdb_limiter: NmdbRequestLimiter | None = None,
 ) -> DownloadResult:
     started = time.time()
     if task.action == "skip":
@@ -754,21 +677,9 @@ def execute_task(
             console,
             logger,
             cancel_event=cancel_event,
-            nmdb_limiter=nmdb_limiter,
         )
         removed = remove_lower_versions(task.replace_candidates, options.download_dir, logger) if options.overwrite_lower_version else 0
         return DownloadResult("downloaded", task.file_name, task.user_path, task.source, written, removed, time.time() - started, "下载完成")
-    except NmdbNoDataError:
-        return DownloadResult(
-            "skipped",
-            task.file_name,
-            task.user_path,
-            task.source,
-            0,
-            0,
-            time.time() - started,
-            "NMDB 该时段无数据",
-        )
     except LocalFileError:
         raise
     except TransientDownloadError:
@@ -784,18 +695,10 @@ def execute_downloads(
     console,
     logger: logging.Logger,
     label: str | None = None,
-    nmdb_limiter: NmdbRequestLimiter | None = None,
 ) -> DownloadRunSummary:
     summary = DownloadRunSummary(total=len(tasks))
     if not tasks:
         return summary
-    has_nmdb_tasks = any(
-        task.source == "official"
-        and task.mission.lower() == "nmdb"
-        for task in tasks
-    )
-    if has_nmdb_tasks and nmdb_limiter is None:
-        nmdb_limiter = NmdbRequestLimiter(options.nmdb_min_request_interval_seconds)
     if options.progress:
         prefix = f"[下载 {label}] " if label else ""
         console.print(
@@ -806,7 +709,7 @@ def execute_downloads(
     completed = 0
     task_iter = iter(tasks)
     pending: dict = {}
-    worker_count = 1 if has_nmdb_tasks else options.max_concurrent
+    worker_count = options.max_concurrent
     pool = ThreadPoolExecutor(max_workers=worker_count)
 
     def submit_next() -> bool:
@@ -823,7 +726,6 @@ def execute_downloads(
             console,
             logger,
             cancel_event,
-            nmdb_limiter,
         )
         pending[future] = task
         return True

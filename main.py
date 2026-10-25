@@ -24,7 +24,6 @@ from downloads import (
     DownloadError,
     DownloadSourceUnavailable,
     LocalFileError,
-    NmdbRequestLimiter,
     build_tasks,
     execute_downloads,
 )
@@ -59,9 +58,9 @@ def setup_logger() -> tuple[logging.Logger, Path]:
 
 def target_source_priority(target: UserTarget, options: Options) -> tuple[str, ...]:
     mission = target.parts[0].lower()
-    if mission in {"cluster", "nmdb"}:
+    if mission == "mms":
         return options.source_priority
-    return tuple(source for source in options.source_priority if source != "official")
+    return ("cdaweb",)
 
 
 def print_config_summary(options: Options, targets: list[UserTarget], console: Console) -> None:
@@ -71,10 +70,6 @@ def print_config_summary(options: Options, targets: list[UserTarget], console: C
     mission = next(iter(missions)) if len(missions) == 1 else None
     console.print(f"  数据源: {' -> '.join(source_label(item, mission) for item in options.source_priority)}")
     console.print(f"  并发数: {options.max_concurrent}，断点续传: {options.resume}")
-    if "nmdb" in missions:
-        console.print(
-            f"  NMDB 请求启动最小间隔: {options.nmdb_min_request_interval_seconds:g}s，强制串行"
-        )
     console.print()
 
 
@@ -151,7 +146,6 @@ def run_targets(
     logger: logging.Logger,
 ) -> int:
     session = ResolverSession(options, logger)
-    nmdb_limiter = NmdbRequestLimiter(options.nmdb_min_request_interval_seconds)
     overall = DownloadRunSummary()
     plan_totals = {
         "remote": 0,
@@ -166,7 +160,7 @@ def run_targets(
         target_sources = target_source_priority(target, options)
         if not target_sources:
             raise ResolveError(
-                f"{target.user_path} 没有适用的数据源；Official 只支持 Cluster 和 NMDB。"
+                f"{target.user_path} 没有适用的数据源。"
             )
         active_source_index = 0
         source_errors: list[str] = []
@@ -228,7 +222,6 @@ def run_targets(
                         console,
                         logger,
                         label=target.user_path,
-                        nmdb_limiter=nmdb_limiter,
                     )
                 except OSError as exc:
                     raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
