@@ -521,6 +521,7 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         "$file_glob",
         "$source_priority",
         "$nmdb_min_request_interval_seconds",
+        "$overwrite_lower_version",
     }
     unknown_controls: list[str] = []
 
@@ -534,6 +535,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
         options_raw["source_priority"] = raw["$source_priority"]
     if "$nmdb_min_request_interval_seconds" in raw:
         options_raw["nmdb_min_request_interval_seconds"] = raw["$nmdb_min_request_interval_seconds"]
+    if "$overwrite_lower_version" in raw:
+        options_raw["overwrite_lower_version"] = raw["$overwrite_lower_version"]
     options = validate_options(options_raw)
 
     root_range = (
@@ -575,6 +578,8 @@ def validate_download_tree(raw: dict) -> tuple[Options, list[UserTarget]]:
                     raise ConfigError("$source_priority 只能写在 DOWNLOAD_TREE 根节点。")
                 if key == "$nmdb_min_request_interval_seconds" and parts:
                     raise ConfigError("$nmdb_min_request_interval_seconds 只能写在 DOWNLOAD_TREE 根节点。")
+                if key == "$overwrite_lower_version" and parts:
+                    raise ConfigError("$overwrite_lower_version 只能写在 DOWNLOAD_TREE 根节点。")
                 continue
             clean = validate_path_segment(key, "DOWNLOAD_TREE 路径键")
             children.append((clean, child))

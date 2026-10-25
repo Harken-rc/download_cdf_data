@@ -233,6 +233,10 @@ def run_targets(
                 except OSError as exc:
                     raise LocalFileError(f"无法创建下载根目录 {options.download_dir}: {exc}") from exc
                 except DownloadSourceUnavailable as exc:
+                    partial_summary = getattr(exc, "partial_summary", None)
+                    if partial_summary is not None:
+                        overall.downloaded += partial_summary.downloaded
+                        overall.bytes_written += partial_summary.bytes_written
                     session.stats.skipped_time_files = time_before
                     session.stats.skipped_undated_files = undated_before
                     source_errors.append(str(exc))

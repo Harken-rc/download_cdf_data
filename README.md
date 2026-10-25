@@ -74,12 +74,13 @@ DOWNLOAD_TREE = {
 - `$time_range` 是包含首尾日期的闭区间。
 - `$source_priority` 是每个目标的数据源尝试顺序，可用值为 `official`、`cdaweb`、`spdf`；默认顺序相同。
 - `$nmdb_min_request_interval_seconds` 限制 NMDB 新请求的启动频率，默认 3 秒；NMDB 下载始终串行。
+- `$overwrite_lower_version` 允许用远端更高版本替换本地已有的更低版本，默认 `False`。
 - 普通键必须对应 `/pub/data/` 下真实存在的目录或文件名。
 - 嵌套关系就是远程文件夹关系。
 - 空字典 `{}` 表示选中该节点：目录会递归读取，文件会直接下载。
 - 本地完整保留 CDAWeb 相对路径，不重新组织目录。
 
-`official` 会按 mission 路由：Cluster 使用 ESA CSA，NMDB 使用官方 NEST CGI；MMS 和其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始。`$source_priority` 和 `$nmdb_min_request_interval_seconds` 只能写在根节点。
+`official` 会按 mission 路由：Cluster 使用 ESA CSA，NMDB 使用官方 NEST CGI；MMS 和其他 mission 会跳过 `official` 并从 CDAWeb/SPDF 开始。`$source_priority`、`$nmdb_min_request_interval_seconds` 和 `$overwrite_lower_version` 只能写在根节点。
 
 上例文件会保存为：
 

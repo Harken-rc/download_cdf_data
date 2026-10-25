@@ -620,6 +620,17 @@ def download_from_url(
             _unlink_part(part_path)
             resume_from = 0
             resume_validator = None
+        if expected_size is not None and resume_from == expected_size:
+            if validate_data_file(part_path, deep=expected_size is None):
+                try:
+                    _remove_resume_metadata(part_path)
+                    part_path.replace(task.local_path)
+                    return task.local_path.stat().st_size
+                except OSError as exc:
+                    raise LocalFileError(f"无法提交下载文件 {task.local_path}: {exc}") from exc
+            _unlink_part(part_path)
+            resume_from = 0
+            resume_validator = None
 
         headers = {"User-Agent": USER_AGENT}
         if resume_from:
@@ -827,7 +838,9 @@ def execute_downloads(
                 try:
                     result = future.result()
                 except TransientDownloadError as exc:
-                    raise DownloadSourceUnavailable(task.source, task.user_path, exc) from exc
+                    source_error = DownloadSourceUnavailable(task.source, task.user_path, exc)
+                    source_error.partial_summary = summary
+                    raise source_error from exc
                 completed += 1
                 summary.record(result)
                 if options.progress:
